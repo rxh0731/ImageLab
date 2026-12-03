@@ -50,8 +50,8 @@ async def process(
         try:
             source.unlink(missing_ok=True)
         except PermissionError:
-            # The processing layer normally closes the image before returning.
-            # Keep the API response useful even if a decoder retains a handle.
+            # 正常处理会在返回前关闭图像。
+            # 如果解码器仍占用文件，也要确保接口能返回结果。
             pass
         raise HTTPException(status_code=422, detail=f"图片处理失败：{exc}") from exc
     result["job_id"] = job_id

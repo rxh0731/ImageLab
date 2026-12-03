@@ -1,0 +1,350 @@
+{
+  "version": 1,
+  "source": "D:\\Code\\ImageLab\\谢福平金刚经\\谢福平金刚经-600\\processed\\字帖507.png",
+  "fingerprint": {
+    "size": 6342715,
+    "mtime_ns": 1795059834073699200
+  },
+  "size": [
+    4668,
+    3022
+  ],
+  "dpi": [
+    299.9994,
+    299.9994
+  ],
+  "dpi_missing": false,
+  "reading_order": "vertical_rl",
+  "regions": [
+    {
+      "x": 3615,
+      "y": 73,
+      "width": 931,
+      "height": 888,
+      "label": "斯",
+      "status": "已确认",
+      "recognition_score": 0.9970700740814209,
+      "uid": "111344546d49406596a1066ab4b974a1",
+      "manually_reviewed": false,
+      "needs_review": false
+    },
+    {
+      "x": 3759,
+      "y": 1051,
+      "width": 899,
+      "height": 799,
+      "label": "阤",
+      "status": "已确认",
+      "recognition_score": 0.0,
+      "uid": "c9e9051a9a47445ea1da802191472aff",
+      "manually_reviewed": true,
+      "needs_review": false
+    },
+    {
+      "x": 3607,
+      "y": 2045,
+      "width": 1016,
+      "height": 829,
+      "label": "含",
+      "status": "已确认",
+      "recognition_score": 0.8393186330795288,
+      "uid": "24e3ebbb32b04dc192271ad760c5e43e",
+      "manually_reviewed": true,
+      "needs_review": true
+    },
+    {
+      "x": 2528,
+      "y": 76,
+      "width": 828,
+      "height": 716,
+      "label": "不",
+      "status": "已确认",
+      "recognition_score": 0.9986095428466797,
+      "uid": "05f98189ebbd40e5a254eeb224716bb1",
+      "manually_reviewed": false,
+      "needs_review": false
+    },
+    {
+      "x": 2589,
+      "y": 907,
+      "width": 930,
+      "height": 784,
+      "label": "也",
+      "status": "已确认",
+      "recognition_score": 0.9998922348022461,
+      "uid": "c7b34372fa4a43d0a78e4f7167bb07d3",
+      "manually_reviewed": false,
+      "needs_review": true
+    },
+    {
+      "x": 2541,
+      "y": 2036,
+      "width": 842,
+      "height": 742,
+      "label": "世",
+      "status": "已确认",
+      "recognition_score": 0.9721999764442444,
+      "uid": "a60848f10aeb4b01ab178f7e34e3ed3a",
+      "manually_reviewed": false,
+      "needs_review": false
+    },
+    {
+      "x": 1305,
+      "y": 79,
+      "width": 974,
+      "height": 700,
+      "label": "如",
+      "status": "已确认",
+      "recognition_score": 0.9936208128929138,
+      "uid": "f4b68c0e5bb74042829723ffda8b7593",
+      "manually_reviewed": false,
+      "needs_review": false
+    },
+    {
+      "x": 1370,
+      "y": 1026,
+      "width": 883,
+      "height": 902,
+      "label": "來",
+      "status": "已确认",
+      "recognition_score": 0.9760594367980957,
+      "uid": "7f2a5a96c6eb438280646bdb1f15b5a0",
+      "manually_reviewed": false,
+      "needs_review": false
+    },
+    {
+      "x": 1364,
+      "y": 2138,
+      "width": 787,
+      "height": 723,
+      "label": "昔",
+      "status": "已确认",
+      "recognition_score": 0.8575614094734192,
+      "uid": "99c3e6cf58b346658e365a8f5725a37f",
+      "manually_reviewed": false,
+      "needs_review": false
+    },
+    {
+      "x": 150,
+      "y": 233,
+      "width": 902,
+      "height": 672,
+      "label": "如",
+      "status": "已确认",
+      "recognition_score": 0.6626545786857605,
+      "uid": "dfb85a39ccb64ce9a6002df6fcdf433e",
+      "manually_reviewed": false,
+      "needs_review": false
+    },
+    {
+      "x": 324,
+      "y": 1098,
+      "width": 744,
+      "height": 790,
+      "label": "來",
+      "status": "已确认",
+      "recognition_score": 0.9928983449935913,
+      "uid": "bb89cc7c9ec243859120a2af62a64af2",
+      "manually_reviewed": false,
+      "needs_review": false
+    },
+    {
+      "x": 236,
+      "y": 2116,
+      "width": 787,
+      "height": 701,
+      "label": "在",
+      "status": "已确认",
+      "recognition_score": 0.9999750852584839,
+      "uid": "60eba1b009064c878fe2ef3a4050d165",
+      "manually_reviewed": false,
+      "needs_review": false
+    }
+  ],
+  "exports": {
+    "111344546d49406596a1066ab4b974a1": {
+      "name": "斯-字帖507-001.png",
+      "recipe": "c4e7bbb0608714c4f51e777178f566f2b031e11eb2f09595ee908aff9ce8a3d9",
+      "file_fingerprint": {
+        "size": 612045,
+        "mtime_ns": 1795275780331440300
+      }
+    },
+    "c9e9051a9a47445ea1da802191472aff": {
+      "name": "阤-字帖507-002.png",
+      "recipe": "205703f9decc13cc2301361d4e6a0969db541791ec18496cbdd7f8611e466327",
+      "file_fingerprint": {
+        "size": 579778,
+        "mtime_ns": 1795336605663140200
+      }
+    },
+    "24e3ebbb32b04dc192271ad760c5e43e": {
+      "name": "含-字帖507-003.png",
+      "recipe": "9b81fb1e6a58f7e06eef296053e910fe25c6a7cad485826e6dced1cbfdc4525f",
+      "file_fingerprint": {
+        "size": 517954,
+        "mtime_ns": 1795353164733590300
+      }
+    },
+    "05f98189ebbd40e5a254eeb224716bb1": {
+      "name": "不-字帖507-004.png",
+      "recipe": "8d0d235f846e6b83f9edd194194be3ccf15c1f4989092d0d91243586101d1218",
+      "file_fingerprint": {
+        "size": 423735,
+        "mtime_ns": 1795275780528880600
+      }
+    },
+    "c7b34372fa4a43d0a78e4f7167bb07d3": {
+      "name": "也-字帖507-005.png",
+      "recipe": "9c59f384f2ebb89bc5a5babbcdc3ebce292eb466c4ede5238f0c5c1f251bb61a",
+      "file_fingerprint": {
+        "size": 525631,
+        "mtime_ns": 1795275780584708700
+      }
+    },
+    "a60848f10aeb4b01ab178f7e34e3ed3a": {
+      "name": "世-字帖507-006.png",
+      "recipe": "9ab5013abae039df6f4a72f9a71ef26b4279a7ca9cf4d758fbebdb24868acc04",
+      "file_fingerprint": {
+        "size": 507727,
+        "mtime_ns": 1795275780631854000
+      }
+    },
+    "f4b68c0e5bb74042829723ffda8b7593": {
+      "name": "如-字帖507-007.png",
+      "recipe": "ad72fd092262bfd8a2d2405941e000393f7a6f510d0965a8bc6289a5ce9add27",
+      "file_fingerprint": {
+        "size": 498089,
+        "mtime_ns": 1795275780699219800
+      }
+    },
+    "7f2a5a96c6eb438280646bdb1f15b5a0": {
+      "name": "來-字帖507-008.png",
+      "recipe": "40ad581ee7ba907269adba9981e9e0cca7c9360c1f4be93a10c52b842a752162",
+      "file_fingerprint": {
+        "size": 668397,
+        "mtime_ns": 1795275780770552700
+      }
+    },
+    "99c3e6cf58b346658e365a8f5725a37f": {
+      "name": "昔-字帖507-009.png",
+      "recipe": "29bd54383052ec659e5b0bf7350cb8215a5e908c7e67f66cf287e026d050ecaa",
+      "file_fingerprint": {
+        "size": 532570,
+        "mtime_ns": 1795275780822316600
+      }
+    },
+    "dfb85a39ccb64ce9a6002df6fcdf433e": {
+      "name": "如-字帖507-010.png",
+      "recipe": "30cc585cbdf883ea62f31f2d5c9f388c93d2bb0f7b229b2165c1ebf7ebbb5001",
+      "file_fingerprint": {
+        "size": 366783,
+        "mtime_ns": 1795275780869814100
+      }
+    },
+    "bb89cc7c9ec243859120a2af62a64af2": {
+      "name": "來-字帖507-011.png",
+      "recipe": "289bfb1381009af2bf08b918e9fc41ab4c21000130adf4800aecfe5990ff0214",
+      "file_fingerprint": {
+        "size": 491360,
+        "mtime_ns": 1795275780938314400
+      }
+    },
+    "60eba1b009064c878fe2ef3a4050d165": {
+      "name": "在-字帖507-012.png",
+      "recipe": "56a0ea036423f1a8bb939cda56446f3745a22d7136c0935adde00954cf00b3e6",
+      "file_fingerprint": {
+        "size": 428178,
+        "mtime_ns": 1795275780999682000
+      }
+    }
+  },
+  "analysis_seconds": 15.431,
+  "thumbnail_boxes": {
+    "111344546d49406596a1066ab4b974a1": [
+      3615,
+      73,
+      931,
+      888
+    ],
+    "c9e9051a9a47445ea1da802191472aff": [
+      3759,
+      1051,
+      899,
+      799
+    ],
+    "24e3ebbb32b04dc192271ad760c5e43e": [
+      3607,
+      2045,
+      1016,
+      829
+    ],
+    "05f98189ebbd40e5a254eeb224716bb1": [
+      2528,
+      76,
+      828,
+      716
+    ],
+    "c7b34372fa4a43d0a78e4f7167bb07d3": [
+      2589,
+      907,
+      930,
+      784
+    ],
+    "a60848f10aeb4b01ab178f7e34e3ed3a": [
+      2541,
+      2036,
+      842,
+      742
+    ],
+    "f4b68c0e5bb74042829723ffda8b7593": [
+      1305,
+      79,
+      974,
+      700
+    ],
+    "7f2a5a96c6eb438280646bdb1f15b5a0": [
+      1370,
+      1026,
+      883,
+      902
+    ],
+    "99c3e6cf58b346658e365a8f5725a37f": [
+      1364,
+      2138,
+      787,
+      723
+    ],
+    "dfb85a39ccb64ce9a6002df6fcdf433e": [
+      150,
+      233,
+      902,
+      672
+    ],
+    "bb89cc7c9ec243859120a2af62a64af2": [
+      324,
+      1098,
+      744,
+      790
+    ],
+    "60eba1b009064c878fe2ef3a4050d165": [
+      236,
+      2116,
+      787,
+      701
+    ]
+  },
+  "thumbnail_version": 3,
+  "export_settings": {
+    "reading_order": "vertical_rl",
+    "format": "png",
+    "white_background": false,
+    "margin_percent": 10,
+    "use_output_dpi": false,
+    "dpi": 300,
+    "allow_missing_dpi": false,
+    "fallback_dpi": 300
+  },
+  "include_pending": false,
+  "pending_export": false
+}

@@ -1,4 +1,4 @@
-"""Static UI proposal only. Does not import or modify ImageLab application code."""
+"""静态界面设计稿的生成脚本。独立于 ImageLab 运行代码。"""
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 import numpy as np
@@ -132,13 +132,13 @@ def pager(c,title='原图与去背景结果对比'):
 
 source=Image.open(ROOT/'谢福平金刚经/谢福平金刚经-600/字帖001.jpg')
 source.thumbnail((1600,1600),Image.Resampling.LANCZOS)
-# Illustrative transparent-text content for UI review, not a processing algorithm change.
+# 用透明文字内容示意界面效果。
 arr=np.array(source)
 alpha=(arr[:,:,1] < 100).astype('uint8')*255
 clean=source.convert('RGBA');clean.putalpha(Image.fromarray(alpha))
 white=Image.new('RGB',source.size,'white');white.paste(clean,mask=clean.getchannel('A'))
 glyphs=['住','法','所','語','法','而','得','者','而','行','法','如']
-# Normalized bounds on the actual sample page, in horizontal reading order.
+# 用实际样页的归一化边界，按横排阅读顺序展示。
 bounds=[(.060,.115,.250,.350),(.305,.130,.488,.350),(.540,.140,.728,.370),(.775,.115,.982,.355),
         (.058,.385,.253,.632),(.306,.425,.490,.626),(.540,.430,.734,.640),(.776,.425,.982,.660),
         (.066,.708,.248,.902),(.288,.707,.493,.932),(.535,.704,.735,.919),(.779,.716,.985,.950)]

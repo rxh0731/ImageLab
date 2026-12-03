@@ -1,4 +1,4 @@
-"""Image exports and genuine Photoshop-compatible layers (not TIFF pages)."""
+"""导出图像及兼容 Photoshop 的实际图层。"""
 from __future__ import annotations
 
 from io import BytesIO
@@ -54,8 +54,8 @@ def _make_document(image: Image.Image, white: bool, dpi: tuple[float, float], te
     layer = document.create_pixel_layer(image, name=text_layer_name, compression=Compression.RLE)
     layer.name = text_layer_name
     document._update_record()
-    # Supply an exact Pillow composite instead of float compositing millions
-    # of pixels again. The channel data below is lossless, including alpha.
+    # 复用 Pillow 已计算的合成图，避免对数百万像素重复浮点合成。
+    # 下方的通道像素和透明度均以无损方式写入。
     composite = on_white(image).convert("RGBA") if white else image
     document._record.image_data.set_data([band.tobytes() for band in composite.split()], document._record.header)
     if white:
@@ -79,7 +79,7 @@ def _tiff_layer_data(document) -> bytes:
 
 
 def read_layered_tiff(path: Path):
-    """Return the embedded PSD layer tree, or None for an ordinary TIFF."""
+    """读取内嵌的 PSD 图层树，普通 TIFF 返回空值。"""
     from psd_tools import PSDImage
     from psd_tools.psd.layer_and_mask import LayerInfoBlock
     with Image.open(path) as image:
@@ -105,13 +105,13 @@ def read_layered_tiff(path: Path):
 
 
 def read_text_image(path: Path) -> Image.Image:
-    """Load editable text, preserving layer alpha even with a white bottom layer."""
+    """读取可编辑的文字像素，保留文字层的透明通道。"""
     document = None
     if path.suffix.lower() == ".psd":
         from psd_tools import PSDImage
         document = PSDImage.open(path)
     elif path.suffix.lower() in {".tif", ".tiff"}:
-        # Ordinary TIFFs need no PSD parsing or extra allocation.
+        # 普通 TIFF 可直接解码，省去 PSD 解析和额外内存分配。
         with Image.open(path) as image:
             if TIFF_LAYER_TAG in getattr(image, "tag_v2", {}):
                 document = read_layered_tiff(path)
@@ -129,7 +129,7 @@ def read_text_image(path: Path) -> Image.Image:
 
 def read_dpi(path: Path, fallback: float = 300.0) -> tuple[float, float]:
     if path.suffix.lower() == ".psd":
-        # Read only the PSD header/resources, without decoding its layer planes.
+        # 只读取 PSD 文件头和资源区，跳过各图层像素解码。
         from psd_tools.constants import Resource
         from psd_tools.psd.header import FileHeader
         from psd_tools.psd.color_mode_data import ColorModeData
@@ -186,10 +186,8 @@ def export_image(image: Image.Image, destination: Path, output_format: str = "ti
             layer_data = _tiff_layer_data(document)
             progress(70, "写入分层 TIFF")
             with on_white(image) as composite:
-                # Photoshop interprets ImageSourceData using the TIFF byte
-                # order. PSD layer records are big endian, so the containing
-                # TIFF must also be big endian (Pillow writes RGB as little
-                # endian and Photoshop then rejects otherwise valid layers).
+                # Photoshop 按 TIFF 字节序解析 ImageSourceData。
+                # PSD 图层记录为大端序，承载它的 TIFF 也必须采用大端序，否则 Photoshop 会拒绝有效图层。
                 tifffile.imwrite(temporary, np.asarray(composite), byteorder=">",
                                  photometric="rgb", metadata=None,
                                  compression="deflate", compressionargs={"level": 3},
@@ -201,8 +199,7 @@ def export_image(image: Image.Image, destination: Path, output_format: str = "ti
         if overwrite:
             os.replace(temporary, destination)
         else:
-            # Same-directory hard-link creation atomically refuses a file
-            # created by somebody else while this batch item was processing.
+            # 通过同目录的硬链接原子创建目标文件，防止覆盖处理期间出现的同名文件。
             os.link(temporary, destination)
             temporary.unlink()
         progress(100, "保存完成")

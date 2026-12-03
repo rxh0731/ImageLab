@@ -1,0 +1,206 @@
+{
+  "version": 1,
+  "source": "D:\\Code\\ImageLab\\金刚经字库\\原图反相\\金刚经1X.png",
+  "fingerprint": {
+    "size": 43564089,
+    "mtime_ns": 1795606435142436900
+  },
+  "size": [
+    8858,
+    26575
+  ],
+  "dpi": [
+    150.01239999999999,
+    150.01239999999999
+  ],
+  "dpi_missing": false,
+  "reading_order": "vertical_rl",
+  "regions": [
+    {
+      "x": 7450,
+      "y": 597,
+      "width": 907,
+      "height": 7416,
+      "label": "未识别",
+      "status": "待校对",
+      "recognition_score": 0.0,
+      "uid": "19823c91756543188bbb818c49604889",
+      "manually_reviewed": false,
+      "needs_review": false
+    },
+    {
+      "x": 6541,
+      "y": 617,
+      "width": 909,
+      "height": 24765,
+      "label": "未识别",
+      "status": "待校对",
+      "recognition_score": 0.0,
+      "uid": "b5a56c2669b340b0ad3152af40adf0b0",
+      "manually_reviewed": false,
+      "needs_review": true
+    },
+    {
+      "x": 5670,
+      "y": 654,
+      "width": 948,
+      "height": 24798,
+      "label": "未识别",
+      "status": "待校对",
+      "recognition_score": 0.0,
+      "uid": "45f36847b84445bd8ee6774eeafc0517",
+      "manually_reviewed": false,
+      "needs_review": true
+    },
+    {
+      "x": 4870,
+      "y": 692,
+      "width": 917,
+      "height": 24652,
+      "label": "未识别",
+      "status": "待校对",
+      "recognition_score": 0.0,
+      "uid": "8cc4db9fc0c745beb84cb964a7e6e2cd",
+      "manually_reviewed": false,
+      "needs_review": true
+    },
+    {
+      "x": 4125,
+      "y": 702,
+      "width": 808,
+      "height": 24656,
+      "label": "未识别",
+      "status": "待校对",
+      "recognition_score": 0.0,
+      "uid": "53bb68b291c84cd0882d20a10296a9fe",
+      "manually_reviewed": false,
+      "needs_review": true
+    },
+    {
+      "x": 3272,
+      "y": 655,
+      "width": 851,
+      "height": 24683,
+      "label": "未识别",
+      "status": "待校对",
+      "recognition_score": 0.0,
+      "uid": "938f3e6a7de846af990a97e462762193",
+      "manually_reviewed": false,
+      "needs_review": true
+    },
+    {
+      "x": 2344,
+      "y": 614,
+      "width": 1031,
+      "height": 24748,
+      "label": "未识别",
+      "status": "待校对",
+      "recognition_score": 0.0,
+      "uid": "c3811da306724e2abee29071bd8e935c",
+      "manually_reviewed": false,
+      "needs_review": true
+    },
+    {
+      "x": 1599,
+      "y": 729,
+      "width": 881,
+      "height": 24626,
+      "label": "未识别",
+      "status": "待校对",
+      "recognition_score": 0.0,
+      "uid": "d39144cefffb4e8fa397bb380ab1d635",
+      "manually_reviewed": false,
+      "needs_review": true
+    },
+    {
+      "x": 804,
+      "y": 679,
+      "width": 838,
+      "height": 24678,
+      "label": "未识别",
+      "status": "待校对",
+      "recognition_score": 0.0,
+      "uid": "891711ea009d443182b4b5a80d6b8cfa",
+      "manually_reviewed": false,
+      "needs_review": true
+    },
+    {
+      "x": 8,
+      "y": 661,
+      "width": 871,
+      "height": 24721,
+      "label": "未识别",
+      "status": "待校对",
+      "recognition_score": 0.0,
+      "uid": "bd5722c34cde4fd5aaaf2f8570e28531",
+      "manually_reviewed": false,
+      "needs_review": true
+    }
+  ],
+  "exports": {},
+  "analysis_seconds": 34.183,
+  "pending_export": false,
+  "thumbnail_boxes": {
+    "19823c91756543188bbb818c49604889": [
+      7450,
+      597,
+      907,
+      7416
+    ],
+    "b5a56c2669b340b0ad3152af40adf0b0": [
+      6541,
+      617,
+      909,
+      24765
+    ],
+    "45f36847b84445bd8ee6774eeafc0517": [
+      5670,
+      654,
+      948,
+      24798
+    ],
+    "8cc4db9fc0c745beb84cb964a7e6e2cd": [
+      4870,
+      692,
+      917,
+      24652
+    ],
+    "53bb68b291c84cd0882d20a10296a9fe": [
+      4125,
+      702,
+      808,
+      24656
+    ],
+    "938f3e6a7de846af990a97e462762193": [
+      3272,
+      655,
+      851,
+      24683
+    ],
+    "c3811da306724e2abee29071bd8e935c": [
+      2344,
+      614,
+      1031,
+      24748
+    ],
+    "d39144cefffb4e8fa397bb380ab1d635": [
+      1599,
+      729,
+      881,
+      24626
+    ],
+    "891711ea009d443182b4b5a80d6b8cfa": [
+      804,
+      679,
+      838,
+      24678
+    ],
+    "bd5722c34cde4fd5aaaf2f8570e28531": [
+      8,
+      661,
+      871,
+      24721
+    ]
+  },
+  "thumbnail_version": 3
+}

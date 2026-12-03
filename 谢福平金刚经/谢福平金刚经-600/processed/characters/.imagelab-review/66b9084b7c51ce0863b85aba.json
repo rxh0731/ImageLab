@@ -1,0 +1,116 @@
+{
+  "version": 1,
+  "source": "D:\\Code\\ImageLab\\谢福平金刚经\\谢福平金刚经-600\\processed\\字帖056.png",
+  "fingerprint": {
+    "size": 1141649,
+    "mtime_ns": 1795057869907888700
+  },
+  "size": [
+    1146,
+    3068
+  ],
+  "dpi": [
+    299.9994,
+    299.9994
+  ],
+  "dpi_missing": false,
+  "reading_order": "vertical_rl",
+  "regions": [
+    {
+      "x": 162,
+      "y": 11,
+      "width": 887,
+      "height": 675,
+      "label": "此",
+      "status": "已确认",
+      "recognition_score": 0.9951745867729187,
+      "uid": "2b71feae757643f4ab8c178846139f15",
+      "manually_reviewed": false,
+      "needs_review": true
+    },
+    {
+      "x": 158,
+      "y": 1170,
+      "width": 886,
+      "height": 822,
+      "label": "經",
+      "status": "已确认",
+      "recognition_score": 0.6832719445228577,
+      "uid": "5e9475788d584e00b7d7235dc1077f60",
+      "manually_reviewed": true,
+      "needs_review": true
+    },
+    {
+      "x": 277,
+      "y": 2617,
+      "width": 618,
+      "height": 183,
+      "label": "一",
+      "status": "已确认",
+      "recognition_score": 0.9708026051521301,
+      "uid": "a2988a242e1740068ef34cb98b0c8759",
+      "manually_reviewed": false,
+      "needs_review": false
+    }
+  ],
+  "exports": {
+    "2b71feae757643f4ab8c178846139f15": {
+      "name": "此-字帖056-001.png",
+      "recipe": "d937656ef81f18ef3f7eea433615e7c00ff0d423bd05b1247ad48ff660073a8f",
+      "file_fingerprint": {
+        "size": 372360,
+        "mtime_ns": 1795270877048026400
+      }
+    },
+    "5e9475788d584e00b7d7235dc1077f60": {
+      "name": "經-字帖056-002.png",
+      "recipe": "3bbfe2397f7484af5e427bc60a7c40793e498510056e297134e258ecb54b2374",
+      "file_fingerprint": {
+        "size": 606693,
+        "mtime_ns": 1795339252648619400
+      }
+    },
+    "a2988a242e1740068ef34cb98b0c8759": {
+      "name": "一-字帖056-003.png",
+      "recipe": "658c74710230e74b6ac65710cef4721c1e80f50a1648c9fff6ac213c6f20d896",
+      "file_fingerprint": {
+        "size": 140149,
+        "mtime_ns": 1795270877238162600
+      }
+    }
+  },
+  "analysis_seconds": 4.592,
+  "thumbnail_boxes": {
+    "2b71feae757643f4ab8c178846139f15": [
+      162,
+      11,
+      887,
+      675
+    ],
+    "5e9475788d584e00b7d7235dc1077f60": [
+      158,
+      1170,
+      886,
+      822
+    ],
+    "a2988a242e1740068ef34cb98b0c8759": [
+      277,
+      2617,
+      618,
+      183
+    ]
+  },
+  "thumbnail_version": 3,
+  "export_settings": {
+    "reading_order": "vertical_rl",
+    "format": "png",
+    "white_background": false,
+    "margin_percent": 10,
+    "use_output_dpi": false,
+    "dpi": 300,
+    "allow_missing_dpi": false,
+    "fallback_dpi": 300
+  },
+  "include_pending": false,
+  "pending_export": false
+}

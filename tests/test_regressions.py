@@ -1,4 +1,4 @@
-"""Regression checks for preview colors, ink preservation and desktop exports."""
+"""覆盖预览颜色、笔画保护和桌面导出的回归用例。"""
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,12 +11,28 @@ import numpy as np
 from PIL import Image, ImageDraw
 from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QPointF
+from PySide6.QtTest import QTest
 
 import app.desktop as desktop
-from app.processing import _refine_faint_stroke_edges, _restore_source_strokes, process_image
+from app.processing import (_refine_faint_stroke_edges, _remove_white_long_page_background,
+                            _restore_source_strokes, process_image)
+from app.xiefuping_cleanup import remove_distant_specks
 
 
 class ImageLabRegressions(unittest.TestCase):
+    def test_xiefuping_cleanup_removes_only_small_components_far_from_strokes(self):
+        mask = np.zeros((650, 800), dtype=np.uint8)
+        mask[80:250, 100:130] = 255
+        mask[180:182, 130:143] = 255  # 相连的细笔保留。
+        mask[250:257, 145:151] = 255  # 靠近主体的独立笔点保留。
+        mask[300:304, 318:360] = 255  # 孤立长横保留。
+        mask[430:445, 550:565] = 255
+        mask[449:454, 551:557] = 255  # 相邻的两处远端杂点一并清除。
+        expected = mask.copy()
+        expected[425:460, 540:575] = 0
+        remove_distant_specks(mask, (600, 600))
+        np.testing.assert_array_equal(mask, expected)
+
     @classmethod
     def setUpClass(cls):
         cls.qt_app = QApplication.instance() or QApplication([])
@@ -55,7 +71,7 @@ class ImageLabRegressions(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(received[0].pixelColor(70, 40).getRgb()[:3], (27, 45, 62))
         self.assertEqual(received[0].pixelColor(0, 0).getRgb()[:3], (229, 205, 164))
-        # Check the downsampled path too, including odd image row widths.
+        # 同时检查下采样路径，包括奇数行宽。
         large = self.root / "large.tif"
         with Image.new("RGB", (1025, 1001), (25, 70, 130)) as image:
             image.save(large)
@@ -77,25 +93,77 @@ class ImageLabRegressions(unittest.TestCase):
         self.assertEqual(received[-1].pixelColor(0, 0).getRgb()[:3], (255, 255, 255))
         self.assertEqual(received[-1].pixelColor(6, 5).getRgb()[:3], (27, 45, 62))
 
+    def test_zoom_in_either_pane_loads_both_previews(self):
+        source = self.make_source()
+        result = self.root / "result.png"
+        with Image.new("RGBA", (241, 180), (27, 45, 62, 128)) as image:
+            image.save(result)
+        preview = self.root / "preview.png"
+        with Image.new("RGBA", (24, 18), (27, 45, 62, 128)) as image:
+            image.save(preview)
+
+        window = desktop.MainWindow()
+        self.addCleanup(window.close)
+        window.show()
+        self.qt_app.processEvents()
+        original, cleaned = window.original_view, window.cleaned_view
+        original_messages, cleaned_messages = [], []
+        original.high_res_status.connect(original_messages.append)
+        cleaned.high_res_status.connect(cleaned_messages.append)
+        for active in (cleaned, original):
+            with self.subTest(active=active.title):
+                original_messages.clear()
+                cleaned_messages.clear()
+                for view, path in ((original, source), (cleaned, result)):
+                    view.set_image(preview, high_res_source=path)
+                    view.set_coordinate_size(241, 180, 300)
+                window.reset_views()
+                active.zoom_at(QPointF(active.rect().center()), 120)
+                zoom, pan = active.zoom, QPointF(active.pan)
+                for _ in range(500):
+                    self.assertFalse(original._loaders and cleaned._loaders)
+                    if not window._pending_high_res_views and not (original._loaders or cleaned._loaders):
+                        break
+                    QTest.qWait(10)
+                self.assertEqual(original.pixmap.size().toTuple(), (241, 180))
+                self.assertEqual(cleaned.pixmap.size().toTuple(), (241, 180))
+                self.assertEqual(cleaned.pixmap.toImage().pixelColor(0, 0).alpha(), 128)
+                self.assertEqual((original.zoom, original.pan), (zoom, pan))
+                self.assertEqual((cleaned.zoom, cleaned.pan), (zoom, pan))
+                self.assertIn("高清原图已载入", original_messages[-1])
+                self.assertIn("高清去背景结果已载入", cleaned_messages[-1])
+
     def test_reconstruction_restores_ink_holes_but_keeps_glyph_counters_and_noise_removed(self):
         source = np.full((160, 180), 220, np.uint8)
         source[20:140, 25:155] = 45
-        source[55:105, 65:115] = 220  # Real enclosed counter.
-        source[5:8, 5:8] = 45  # Isolated speck with no retained ink support.
+        source[55:105, 65:115] = 220  # 真正封闭的字内空白。
+        source[5:8, 5:8] = 45  # 缺少墨迹支撑的孤立杂点。
         keep = np.where(source < 100, 255, 0).astype(np.uint8)
-        keep[30:48, 45:60] = 0  # Artificial cut through solid source ink.
+        keep[30:48, 45:60] = 0  # 人为在连续原墨内切出的断口。
         keep[5:8, 5:8] = 0
         repaired = _restore_source_strokes(keep, source)
         self.assertTrue(np.all(repaired[30:48, 45:60] == 255))
         self.assertTrue(np.all(repaired[55:105, 65:115] == 0))
         self.assertTrue(np.all(repaired[5:8, 5:8] == 0))
 
+    def test_long_white_page_clears_reintroduced_white_counter_pixels(self):
+        source = np.full((9000, 3000), 255, np.uint8)
+        source[500:8500, 900:2100] = 45
+        source[2500:3500, 1200:1800] = 255
+        mask = np.zeros_like(source)
+        mask[500:8500, 900:2100] = 255
+        mask[2500:3500, 1200:1800] = 255
+        cleared = _remove_white_long_page_background(mask, source)
+        self.assertEqual(cleared[1000, 1000], 255)
+        self.assertEqual(cleared[2800, 1400], 0)
+        self.assertEqual(cleared[0, 0], 0)
+
     def test_colored_rubbing_reconstruction_restores_lighter_ink_texture(self):
         source_rgb = np.full((180, 220, 3), (232, 181, 91), dtype=np.uint8)
         source_rgb[35:145, 35:185] = (42, 70, 48)
         source_gray = np.asarray(Image.fromarray(source_rgb).convert("L"), dtype=np.uint8)
         keep = np.where(source_gray < 110, 255, 0).astype(np.uint8)
-        # Simulate a pale textured gap inside an otherwise continuous stroke.
+        # 模拟连续笔画内部的浅色纹理缺口。
         keep[75:105, 80:140] = 0
         repaired = _restore_source_strokes(keep, source_gray, source_rgb)
         self.assertTrue(np.all(repaired[75:105, 80:140] == 255))
@@ -103,13 +171,12 @@ class ImageLabRegressions(unittest.TestCase):
     def test_colored_paper_texture_touching_stroke_is_not_restored(self):
         source_rgb = np.full((180, 220, 3), (232, 181, 91), dtype=np.uint8)
         source_rgb[35:145, 35:185] = (42, 70, 48)
-        # A dark orange paper patch touches the stroke. It resembles ink in
-        # brightness but remains distinguishable by its chroma.
+        # 深橙色纸斑与笔画相接，亮度接近墨迹，但可通过色度区分。
         source_rgb[80:110, 185:205] = (140, 100, 45)
         source_gray = np.asarray(Image.fromarray(source_rgb).convert("L"), dtype=np.uint8)
         keep = np.where(source_gray < 110, 255, 0).astype(np.uint8)
-        keep[75:105, 80:140] = 0  # Real stroke gap should still be repaired.
-        keep[80:110, 185:205] = 0  # Paper patch must remain transparent.
+        keep[75:105, 80:140] = 0  # 真实笔画缺口仍应修复。
+        keep[80:110, 185:205] = 0  # 纸斑应保持透明。
         repaired = _restore_source_strokes(keep, source_gray, source_rgb)
         self.assertTrue(np.all(repaired[75:105, 80:140] == 255))
         self.assertTrue(np.all(repaired[80:110, 185:205] == 0))
@@ -118,13 +185,12 @@ class ImageLabRegressions(unittest.TestCase):
         paper = (232, 181, 91)
         source_rgb = np.full((240, 320, 3), paper, dtype=np.uint8)
         source_rgb[20:160, 20:200] = (35, 34, 16)
-        # Ink-heavy pages drive the green-channel threshold to 70. These
-        # lighter ink samples must survive even though they exceed it.
+        # 墨色很重时绿色通道阈值会降到 70，这些超过阈值的真实浅墨也须保留。
         source_rgb[40:43, 40:43] = (104, 101, 87)
         source_rgb[50:53, 50:53] = (133, 132, 114)
-        source_rgb[60:63, 60:63] = paper  # Tiny real paper-colored aperture.
-        source_rgb[90:120, 90:120] = paper  # Large enclosed counter.
-        source_rgb[130:133, 20:60] = paper  # Open narrow stroke gap.
+        source_rgb[60:63, 60:63] = paper  # 真实的微小纸色孔隙。
+        source_rgb[90:120, 90:120] = paper  # 封闭的大型字内空白。
+        source_rgb[130:133, 20:60] = paper  # 与外部相通的窄笔画缺口。
         source_gray = np.asarray(Image.fromarray(source_rgb).convert("L"), dtype=np.uint8)
         keep = np.where(source_gray < 70, 255, 0).astype(np.uint8)
         before_rgb = source_rgb.copy()
@@ -140,16 +206,16 @@ class ImageLabRegressions(unittest.TestCase):
         paper = (232, 181, 91)
         source_rgb = np.full((240, 320, 3), paper, dtype=np.uint8)
         source_rgb[20:190, 20:220] = (65, 56, 2)
-        # Brown source ink exceeds the neutral-ink chroma ceiling. Cover
-        # both a substantial interior hole and a cut open to the outer edge.
+        # 棕墨超过中性墨迹的色度上限。
+        # 覆盖较大的内部孔洞和与外部相通的缺口。
         source_rgb[50:70, 60:80] = (122, 90, 20)
         source_rgb[80:90, 195:220] = (122, 90, 20)
-        source_rgb[110:140, 220:240] = (140, 100, 45)  # Touching paper stain.
-        source_rgb[120:155, 80:115] = paper  # Genuine character counter.
-        source_rgb[160:163, 25:70] = paper  # Thin open paper gap.
-        source_rgb[205:208, 260:263] = (122, 90, 20)  # Isolated grain.
+        source_rgb[110:140, 220:240] = (140, 100, 45)  # 与字形相接的纸面污迹。
+        source_rgb[120:155, 80:115] = paper  # 真实的字内空白。
+        source_rgb[160:163, 25:70] = paper  # 与外部相通的细纸缝。
+        source_rgb[205:208, 260:263] = (122, 90, 20)  # 孤立颗粒。
         source_rgb[100:120, 140:160] = paper
-        source_rgb[108:111, 148:151] = (122, 90, 20)  # Grain inside a small counter.
+        source_rgb[108:111, 148:151] = (122, 90, 20)  # 小空白内部的纸面颗粒。
         source_gray = np.asarray(Image.fromarray(source_rgb).convert("L"))
         keep = np.where(source_gray < 70, 255, 0).astype(np.uint8)
         before = source_rgb.copy()
@@ -167,11 +233,11 @@ class ImageLabRegressions(unittest.TestCase):
     def test_faint_edge_refinement_retains_source_fringe_and_rejects_paper(self):
         source = np.full((260, 320, 3), (232, 181, 91), np.uint8)
         source[50:210, 50:230] = (120, 100, 60)
-        source[50:210, 228:230] = (163, 147, 100)  # Pale outer ink fringe.
-        source[90:110, 230:240] = (140, 100, 45)  # Touching orange pattern.
-        source[120:150, 110:140] = (232, 181, 91)  # Actual counter.
-        source[170:172, 50:80] = (232, 181, 91)  # Open paper gap.
-        source[60:65, 232:234] = (120, 100, 60)  # Nearby isolated dark grain.
+        source[50:210, 228:230] = (163, 147, 100)  # 浅色外缘墨迹。
+        source[90:110, 230:240] = (140, 100, 45)  # 紧贴字形的橙色底纹。
+        source[120:150, 110:140] = (232, 181, 91)  # 真实的内部空白。
+        source[170:172, 50:80] = (232, 181, 91)  # 与外部相通的纸缝。
+        source[60:65, 232:234] = (120, 100, 60)  # 附近孤立的深色颗粒。
         keep = np.zeros(source.shape[:2], np.uint8)
         keep[52:208, 52:228] = 255
         keep[120:150, 110:140] = 0
@@ -203,16 +269,15 @@ class ImageLabRegressions(unittest.TestCase):
         stroke[texture >= 55] = (70, 67, 52)
         stroke[texture >= 85] = (125, 120, 105)
         source[30:250, 30:270] = stroke
-        # Dark median ink used to skip edge repair, despite pale scan grain
-        # cutting holes inside it and notches open to the outer boundary.
+        # 墨色中位数较深的区域过去会略过边缘修复，浅色扫描纹仍可能在笔画内部形成孔洞或在外缘形成缺口。
         source[80:94, 90:104] = (100, 96, 80)
         source[135:155, 30:44] = (100, 96, 80)
-        source[170:190, 30:44] = (232, 181, 91)  # Real open paper gap.
-        source[110:140, 160:190] = (232, 181, 91)  # Real counter.
-        source[150:160, 270:280] = (140, 100, 45)  # Touching orange paper.
-        source[55:59, 274:278] = (100, 96, 80)  # Detached dark grain.
-        source[210, 270:282] = (100, 96, 80)  # Thin touching background line.
-        source[220:223, 270:290] = (100, 96, 80)  # Several-pixel scan hairline.
+        source[170:190, 30:44] = (232, 181, 91)  # 真实的开放纸缝。
+        source[110:140, 160:190] = (232, 181, 91)  # 真实的字内空白。
+        source[150:160, 270:280] = (140, 100, 45)  # 紧贴笔画的橙色纸面。
+        source[55:59, 274:278] = (100, 96, 80)  # 离散的深色颗粒。
+        source[210, 270:282] = (100, 96, 80)  # 与字形相接的细背景线。
+        source[220:223, 270:290] = (100, 96, 80)  # 宽度为几个像素的扫描细线。
         keep = np.zeros(source.shape[:2], np.uint8)
         keep[30:250, 30:270] = 255
         keep[80:94, 90:104] = 0
@@ -235,22 +300,22 @@ class ImageLabRegressions(unittest.TestCase):
 
     def test_textured_faint_tip_repairs_deep_notch_but_preserves_paper_and_components(self):
         source = np.full((280, 340, 3), (232, 181, 91), np.uint8)
-        source[::2] = (250, 235, 170)  # Alternating bare paper and orange pattern.
+        source[::2] = (250, 235, 170)  # 白纸与橙色底纹交替出现。
         texture = np.random.default_rng(331).integers(0, 100, size=(200, 220))
         stroke = np.full((200, 220, 3), (90, 75, 25), np.uint8)
         stroke[texture >= 55] = (120, 100, 60)
         stroke[texture >= 80] = (160, 145, 100)
         stroke[texture >= 98] = (130, 100, 10)
         source[30:230, 30:250] = stroke
-        # A 14px-deep cut open to the exterior exceeds the 3px edge band.
+        # 与外部相通的缺口深度为 14 像素，超过 3 像素的边缘带。
         source[175:195, 236:250] = (139, 102, 32)
-        source[181:183, 241:243] = (247, 230, 174)  # Near-white ink highlight inside the cut.
-        source[185:187, 246:248] = (232, 181, 91)  # Real paper aperture must remain open.
-        source[190:192, 239:241] = (255, 250, 230)  # Bare white paper aperture.
-        source[80:110, 236:250] = (232, 181, 91)  # Genuine open paper gap.
-        source[130:150, 100:130] = (232, 181, 91)  # Actual counter.
-        # A separate paper/ink speck must not acquire a hull joining it to
-        # the main stroke; hulls are computed independently per component.
+        source[181:183, 241:243] = (247, 230, 174)  # 缺口内部接近白色的墨迹高光。
+        source[185:187, 246:248] = (232, 181, 91)  # 真实的纸面小孔仍应保持开放。
+        source[190:192, 239:241] = (255, 250, 230)  # 白纸上的真实孔隙。
+        source[80:110, 236:250] = (232, 181, 91)  # 真实的开放纸缝。
+        source[130:150, 100:130] = (232, 181, 91)  # 真实的内部空白。
+        # 孤立纸纹或墨点不能借凸包连到主笔画。
+        # 各连通域应独立计算凸包。
         source[180:184, 254:258] = (139, 102, 32)
         keep = np.zeros(source.shape[:2], np.uint8)
         keep[30:230, 30:250] = 255
@@ -276,8 +341,7 @@ class ImageLabRegressions(unittest.TestCase):
         keep[30:1070, 200:500] = 255
         repaired = _refine_faint_stroke_edges(keep.copy(), source)
         self.assertTrue(np.all(repaired[80:1020, 500:503] == 255))
-        # More unretained source ink exists past the fixed inspection band;
-        # it must not cause iterative outward growth or depend on tile order.
+        # 检查带以外仍有未纳入的源墨，不应触发反复向外扩张，也不应随分块顺序改变。
         self.assertTrue(np.all(repaired[:, 504:] == 0))
         for row in [511, 512, 513, 1023, 1024]:
             np.testing.assert_array_equal(repaired[row, 495:520], repaired[100, 495:520])
@@ -384,7 +448,7 @@ class ImageLabRegressions(unittest.TestCase):
         self.assertEqual(progress, [(1, 2), (2, 2)])
         self.assertEqual((existing.read_bytes(), existing.stat().st_mtime_ns), before)
         self.assertTrue((output / "new.tif").is_file())
-        # Re-running a completed batch does no image processing at all.
+        # 重新运行已完成的批次时，应跳过所有已有结果。
         worker = desktop.BatchWorker([source, new_source], self.source_root, output,
                                      "book", "conservative", True, {"dpi": 600})
         worker.completed.connect(summaries.append)
@@ -430,7 +494,7 @@ class ImageLabRegressions(unittest.TestCase):
         self.assertEqual(edited.getpixel((x, y))[3], 0)
         window.finish_erase()
         self.assertTrue(window._edited_dirty)
-        self.assertIsNone(window._edited_result_path)  # No whole-file write per click.
+        self.assertIsNone(window._edited_result_path)  # 每次点击不应写入整张图像文件。
 
         window.output_root.mkdir()
         destination = window.output_root / "sample.tif"

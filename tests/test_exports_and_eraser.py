@@ -30,8 +30,8 @@ class ExportAndInteractionTests(unittest.TestCase):
         patch.object(desktop, "PREVIEW_CACHE", self.root / "cache").start()
         self.image = Image.new("RGBA", (160, 120), (220, 160, 80, 0))
         self.image.paste((24, 36, 48, 255), (30, 20, 120, 100))
-        self.image.putpixel((45, 44), (102, 99, 80, 255))  # Real lighter ink texture.
-        self.image.putpixel((47, 44), (102, 99, 80, 128))  # Resampled fringe.
+        self.image.putpixel((45, 44), (102, 99, 80, 255))  # 真实的浅色墨迹纹理。
+        self.image.putpixel((47, 44), (102, 99, 80, 128))  # 重采样后的笔画边缘。
 
     def window(self):
         window = desktop.MainWindow()
@@ -67,8 +67,7 @@ class ExportAndInteractionTests(unittest.TestCase):
                             if white:
                                 self.assertTrue(np.all(np.array(document[0].topil(apply_icc=False)) == 255))
                         if fmt == "tif" and white:
-                            # Photoshop requires the TIFF and layer records
-                            # to share their byte order, unlike our own reader.
+                            # Photoshop 要求 TIFF 和图层记录使用相同字节序，自带读取器则可兼容不同字节序。
                             self.assertEqual(path.read_bytes()[:4], b"MM\x00*")
                             with Image.open(path) as tif:
                                 blob = tif.tag_v2[TIFF_LAYER_TAG]
@@ -127,7 +126,59 @@ class ExportAndInteractionTests(unittest.TestCase):
             self.assertIn("已存在", window.status.text())
             self.assertEqual(window.result["enhanced"], "page.psd")
             self.assertEqual(window.cleaned_view.image_dpi, 600)
+            preview = window.cleaned_view.pixmap.toImage()
+            self.assertEqual(preview.pixelColor(0, 0).alpha(), 0)
+            self.assertEqual(preview.pixelColor(47, 44).alpha(), 128)
+            high_res, failures = [], []
+            loader = desktop.ImageLoadWorker(dest / "page.psd", preserve_alpha=True)
+            loader.loaded.connect(high_res.append)
+            loader.failed.connect(failures.append)
+            loader.run()
+            self.assertEqual(failures, [])
+            self.assertEqual(high_res[0].pixelColor(0, 0).alpha(), 0)
             process.assert_not_called()
+
+    def test_result_background_toggle_repaints_transparency_and_erased_ink(self):
+        source = self.root / "page.png"
+        self.image.convert("RGB").save(source, dpi=(300, 300))
+        worker = desktop.ProcessWorker(source, self.root / "work", "book", "balanced",
+                                       True, {"output_format": "jpg"})
+        results, errors = [], []
+        worker.completed.connect(results.append)
+        worker.failed.connect(errors.append)
+        worker.run()
+        self.assertEqual(errors, [])
+        result = results[0]
+        with Image.open(result["preview_path"]) as preview:
+            self.assertEqual(preview.getpixel((0, 0))[3], 0)
+        window = self.window()
+        window.source = source
+        with patch.object(window, "_prepare_edit_image"):
+            window.processing_done(result)
+        view = window.cleaned_view
+        window.resize(1280, 720)
+        window.show()
+        self.app.processEvents()
+        window.reset_views()
+        rect = view._image_rect()
+        background = (rect.topLeft() + QPointF(rect.width() * 10 / 160, rect.height() * 10 / 120)).toPoint()
+        ink = (rect.topLeft() + QPointF(rect.width() * 65 / 160, rect.height() * 65 / 120)).toPoint()
+        before = view.grab().toImage()
+        self.assertEqual(before.pixelColor(background).name(), "#ffffff")
+        self.assertEqual(before.pixelColor(ink).name(), "#182430")
+        window.transparent_preview.setChecked(True)
+        after = view.grab().toImage()
+        self.assertIn(after.pixelColor(background).name(), {"#f0f0f0", "#c8c8c8"})
+        self.assertEqual(after.pixelColor(ink), before.pixelColor(ink))
+        self.assertEqual(view._image_rect(), rect)
+
+        path = desktop.QPainterPath()
+        path.addRect(55, 55, 20, 20)
+        view.erase_paths.append(path)
+        erased = view.grab().toImage()
+        self.assertIn(erased.pixelColor(ink).name(), {"#f0f0f0", "#c8c8c8"})
+        window.transparent_preview.setChecked(False)
+        self.assertEqual(view.grab().toImage().pixelColor(ink).name(), "#ffffff")
 
     def test_format_and_white_layer_options_round_trip_in_templates(self):
         window = self.window()
