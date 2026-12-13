@@ -6,6 +6,8 @@ import numpy as np
 
 from .processing import process_image as _process_image
 
+SUPPORTS_RESULT_SINK = True
+
 
 def remove_distant_specks(mask: np.ndarray, dpi: tuple[float, float]) -> None:
     """仅清除尺寸很小且远离其他有效墨迹的连通域。"""

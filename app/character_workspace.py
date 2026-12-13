@@ -4,8 +4,10 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import asdict
 import json
+from operator import itemgetter
 from pathlib import Path
 import time
+import traceback
 
 from PIL import Image
 from PySide6.QtCore import QEvent, QPointF, Qt, QThread, Signal, QSize
@@ -13,21 +15,25 @@ from PySide6.QtGui import QIcon, QKeySequence, QShortcut, QPixmap, QPainter, QCo
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QFileDialog,
     QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar,
     QPushButton, QSpinBox, QTableWidgetItem,
-    QVBoxLayout, QWidget, QTabWidget, QSizePolicy, QHeaderView, QApplication)
+    QVBoxLayout, QWidget, QTabWidget, QSizePolicy, QHeaderView, QApplication, QFrame)
 from PySide6.QtWidgets import QTabBar
 
 from .character_project import (DEFAULT_SETTINGS, CharacterCancelled, analyze_page,
     fingerprint, load_record, page_files, regions_from_record, save_record,
     source_resolution, sync_exports, thumbnail_path, write_thumbnails, needs_export_pixels,
-    needs_resegmentation, refresh_record_geometry)
+    needs_resegmentation, refresh_record_geometry, recognize_for_review, segment_page_regions)
 from .exporting import LAYERED_FORMATS, read_text_image
 from .ocr_models import DEFAULT_MODEL, MODELS, model_info
-from .segmentation import CHARACTER_CROP_VERSION
-from .widgets import NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox
-from .layout_widgets import PagedTable
+from .character_order import number_character_regions, ordered_character_records
+from .segmentation import CHARACTER_CROP_VERSION, recognize_regions
+from .reference_text import ReferenceMatcher, group_reference_bands, read_reference
+from .reference_review_ui import ReferenceReviewList
+from .widgets import NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox, alt_wheel_is_active
+from .layout_widgets import PagedTable, TaskProgressLine
 from .review_widgets import ReviewTable
 from .character_review import save_review_edits
 from .timing import write_timing
+from .diagnostics import DiagnosticRun, current_run, task_checkpoint
 
 
 class CharacterTask(QThread):
@@ -36,18 +42,28 @@ class CharacterTask(QThread):
     completed = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, job, parent=None):
+    def __init__(self, job, parent=None, *, diagnostic=None):
         super().__init__(parent)
         self.job = job
+        self.diagnostic = diagnostic
 
     def run(self):
+        token = current_run.set(self.diagnostic)
         try:
+            task_checkpoint("后台任务开始")
             result = self.job(self)
+            task_checkpoint("后台结果准备发送")
             self.completed.emit(result)
+            task_checkpoint("后台结果已发送")
         except CharacterCancelled:
+            task_checkpoint("后台任务已取消")
             self.completed.emit({"cancelled": True})
         except Exception as exc:
+            if self.diagnostic:
+                task_checkpoint("后台任务异常", 异常堆栈=traceback.format_exc())
             self.failed.emit(str(exc))
+        finally:
+            current_run.reset(token)
 
     def report(self, value, message):
         if self.isInterruptionRequested():
@@ -81,8 +97,23 @@ class CharacterWorkspace(QWidget):
         self._review_errors = {}
         self._rendering_review = False
         self._after_review_save = None
-        self._alt_zoom_held = False
         self.library = None
+        self.page_dirty = False
+        self._saved_page = None
+        self._after_page_save = None
+        self._batch_completion = None
+        self._save_after_analyze = False
+        self.reference_matcher = None
+        self.reference_path = None
+        self._reference_generation = 0
+        self._reference_worker = None
+        self._reference_pending = None
+        self._reference_list = None
+        self._reference_list_active = False
+        self._reference_list_valid = False
+        self._reference_drafts = {}
+        self._reference_locate_uid = None
+        self._after_reference_save = None
         self._build_ui()
         QApplication.instance().installEventFilter(self)
         if restore:
@@ -99,7 +130,9 @@ class CharacterWorkspace(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(2)
-        paths = QHBoxLayout()
+        self.paths_widget = QWidget()
+        paths = QHBoxLayout(self.paths_widget)
+        paths.setContentsMargins(0, 0, 0, 0)
         self.path_buttons = []
         self.source_edit, self.output_edit = QLineEdit(), QLineEdit()
         for label, edit, callback in (("原图路径", self.source_edit, self.choose_source),
@@ -111,28 +144,30 @@ class CharacterWorkspace(QWidget):
             button.clicked.connect(callback)
             paths.addWidget(button)
             self.path_buttons.append(button)
-        nav = QHBoxLayout()
+        self.nav_widget = QWidget()
+        nav = QHBoxLayout(self.nav_widget)
+        nav.setContentsMargins(0, 0, 0, 0)
         nav.setSpacing(12)
         self.previous_button, self.next_button = QPushButton("上一张"), QPushButton("下一张")
         for button in (self.previous_button, self.next_button):
-            button.setMinimumWidth(90)
-            nav.addWidget(button)
+            button.setMinimumWidth(75)
         self.previous_button.clicked.connect(lambda: self.navigate(-1))
         self.next_button.clicked.connect(lambda: self.navigate(1))
         self.page_label = QLabel("0 / 0")
-        self.page_label.setMinimumWidth(105)
+        self.page_label.setMinimumWidth(68)
         self.page_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        nav.addWidget(self.previous_button)
         nav.addWidget(self.page_label)
+        nav.addWidget(self.next_button)
         nav.addWidget(QLabel("跳至"))
         self.jump_spin = self._spin(1, 999999, 1)
-        self.jump_spin.setMinimumWidth(100)
+        self.jump_spin.setMinimumWidth(72)
         self.jump_spin.editingFinished.connect(lambda: self.go_to(self.jump_spin.value() - 1))
         nav.addWidget(self.jump_spin)
         self.page_filter = NoWheelComboBox()
         self.page_filter.addItems(["全部图片", "含未识别字的图片", "尚未人工审核的图片"])
         self.page_filter.currentIndexChanged.connect(self.refresh_navigation)
         nav.addWidget(self.page_filter)
-        nav.addStretch()
         self.file_label = QLabel("请选择图片目录；已有结果可直接用于取字。")
         self.file_label.setMinimumWidth(0)
         self.file_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -152,9 +187,13 @@ class CharacterWorkspace(QWidget):
         self.host = QWidget()
         self.host_layout = QVBoxLayout(self.host)
         self.host_layout.setContentsMargins(0, 0, 0, 0)
-        self.placeholder = QLabel("选择图片后点击“分字与识别当前页”。\n已有校对记录会恢复，翻页不重新分析。")
+        self.placeholder = QLabel("选择图片后点击“分字与识别”。\n已有校对记录会恢复，翻页不重新分析。")
         self.placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.host_layout.addWidget(self.placeholder)
+        from .desktop import ImageView, OriginalThumbnailList
+        self.loading_preview = ImageView("正在载入图片")
+        self.loading_preview.hide()
+        self.host_layout.addWidget(self.loading_preview, 1)
         self.pages.addTab(self.host, "分字工作台")
 
         settings = QWidget()
@@ -373,39 +412,95 @@ class CharacterWorkspace(QWidget):
         self.export_button = QPushButton("保存校对并更新导出")
         self.export_button.setObjectName("save")
         self.export_button.clicked.connect(self.save_from_workspace)
-        self.batch_button = QPushButton("自动批量提取并导出")
+        self.batch_button = QPushButton("批量提取")
         self.batch_button.clicked.connect(self.batch_export)
         self.cancel_button = QPushButton("取消任务")
         self.cancel_button.clicked.connect(self.cancel_task)
-        bars = QHBoxLayout()
+        self.bars_widget = QWidget()
+        bars = QHBoxLayout(self.bars_widget)
+        bars.setContentsMargins(0, 0, 0, 0)
         self.item_progress, self.total_progress = QProgressBar(), QProgressBar()
         for title, bar in (("当前图片", self.item_progress), ("批量任务", self.total_progress)):
             bar.setRange(0, 100)
             bar.setValue(0)
             bars.addWidget(QLabel(title))
             bars.addWidget(bar, 1)
+        self.legacy_bars = [bars.itemAt(index).widget() for index in range(bars.count())]
+        progress_line = TaskProgressLine("等待任务", self.cancel_button)
+        self.status, self.library_progress = progress_line.message, progress_line.bar
         
-        self.status = QLabel("等待任务")
-        self.status.setMinimumWidth(0)
-        self.status.setWordWrap(True)
-        
-        context_panel = QWidget()
+        self.context_panel = context_panel = QWidget()
         context_panel.setObjectName("contextPanel")
         context_layout = QVBoxLayout(context_panel)
         context_layout.setContentsMargins(8, 5, 8, 5)
         context_layout.setSpacing(3)
-        context_layout.addLayout(paths)
+        self.context_layout = context_layout
+        context_layout.addWidget(self.paths_widget)
         context_layout.addWidget(self.file_label)
-        context_layout.addLayout(nav)
-        action_row = QHBoxLayout()
-        for button in (self.analyze_button, self.export_button, self.batch_button, self.cancel_button):
+        context_layout.addWidget(self.nav_widget)
+        self.action_row = action_row = QHBoxLayout()
+        for button in (self.analyze_button, self.export_button, self.batch_button):
             action_row.addWidget(button)
         action_row.addStretch()
         context_layout.addLayout(action_row)
         root.addWidget(context_panel)
-        root.addWidget(self.pages, 1)
-        root.addLayout(bars)
-        root.addWidget(self.status)
+        self.body = QHBoxLayout()
+        self.project_actions = QWidget(objectName="contextPanel")
+        self.project_actions.setFixedWidth(290)
+        self.project_actions_layout = QVBoxLayout(self.project_actions)
+        self.project_actions_layout.setSpacing(4)
+        self.project_actions.setStyleSheet("QPushButton { min-height: 24px; }")
+        self.project_actions_layout.addWidget(QLabel("分字与识别", objectName="libraryHeading"))
+        self.project_segment = NoWheelComboBox()
+        self.project_ocr = NoWheelComboBox()
+        self.reference_checkbox = QCheckBox("经文参考")
+        self.reference_checkbox.setToolTip("选择参考文本，为当前页文字提供校对候选；不会自动修改识别结果。")
+        self.reference_checkbox.toggled.connect(self._reference_toggled)
+        self.segment_button = QPushButton("分字")
+        self.segment_button.setToolTip("使用当前选中的分字算法重新生成当前页字框")
+        self.segment_button.clicked.connect(self.segment_current)
+        self.ocr_button = QPushButton("文字识别")
+        self.ocr_button.setToolTip("使用当前选中的文字识别算法识别当前页字框")
+        self.ocr_button.clicked.connect(self.recognize_current)
+        for text, combo, action in (("分字算法", self.project_segment, self.segment_button),
+                                    ("文字识别算法", self.project_ocr, self.ocr_button)):
+            label = QLabel(text)
+            label.setBuddy(combo)
+            label_row = QHBoxLayout()
+            label_row.setContentsMargins(0, 0, 0, 0)
+            label_row.addWidget(label)
+            if combo is self.project_ocr:
+                label_row.addStretch(1)
+                label_row.addWidget(self.reference_checkbox)
+            self.project_actions_layout.addLayout(label_row)
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.addWidget(combo, 1)
+            row.addWidget(action)
+            self.project_actions_layout.addLayout(row)
+            combo.activated.connect(lambda _index: self.status.setText("所选算法将在下一次提取时生效。"))
+        self.project_page_actions = QHBoxLayout()
+        self.project_page_separator = QFrame()
+        self.project_page_separator.setFrameShape(QFrame.Shape.HLine)
+        self.project_page_separator.setFrameShadow(QFrame.Shadow.Sunken)
+        self.project_page_separator.setObjectName("projectPageSeparator")
+        self.project_actions_layout.addWidget(self.project_page_separator)
+        self.project_actions_layout.addLayout(self.project_page_actions)
+        self.project_actions_layout.addWidget(QLabel("原图列表", objectName="libraryHeading"))
+        self.project_file_search = QLineEdit()
+        self.project_file_search.setPlaceholderText("查找文件名")
+        self.project_file_search.textChanged.connect(self._filter_project_files)
+        self.project_actions_layout.addWidget(self.project_file_search)
+        self.project_files = OriginalThumbnailList()
+        self.project_files.setToolTip("显示已有初始化图、可进行单字提取的原图")
+        self.project_files.currentRowChanged.connect(self._select_project_file)
+        self.project_actions_layout.addWidget(self.project_files, 1)
+        self.project_actions.hide()
+        self.body.addWidget(self.project_actions)
+        self.body.addWidget(self.pages, 1)
+        root.addLayout(self.body, 1)
+        root.addWidget(self.bars_widget)
+        root.addWidget(progress_line)
         self.pages.currentChanged.connect(self._page_changed)
         self.undo_shortcut = QShortcut(QKeySequence.Undo, self)
         self.undo_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
@@ -445,9 +540,9 @@ class CharacterWorkspace(QWidget):
         return self.panel.preview.rect().contains(point)
 
     def route_wheel_event(self, event) -> bool:
-        if not isinstance(event, QWheelEvent) or not self.panel:
+        if not isinstance(event, QWheelEvent) or not self.panel or not self.panel.preview.isVisible():
             return False
-        if not (self._alt_zoom_held or self.panel.preview._alt_zoom_is_active(event)):
+        if not alt_wheel_is_active(event):
             return False
         if not self._preview_contains_global(event.globalPosition()):
             return False
@@ -461,12 +556,6 @@ class CharacterWorkspace(QWidget):
         return True
 
     def eventFilter(self, watched, event):  # noqa: N802
-        if event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Alt and not event.isAutoRepeat():
-            self._alt_zoom_held = True
-            return False
-        if event.type() == QEvent.Type.KeyRelease and event.key() == Qt.Key.Key_Alt and not event.isAutoRepeat():
-            self._alt_zoom_held = False
-            return False
         if event.type() == QEvent.Type.Wheel and isinstance(event, QWheelEvent):
             if self.route_wheel_event(event):
                 return True
@@ -474,7 +563,8 @@ class CharacterWorkspace(QWidget):
 
     def _page_changed(self, index):
         self.pending_table.commit_editor()
-        self.export_button.setText("保存全部修改" if index == 2 else "保存校对并更新导出")
+        self.export_button.setText("提取并保存" if self.library else
+                                   "保存全部修改" if index == 2 else "保存校对并更新导出")
         self.pending_button.blockSignals(True)
         self.pending_button.setChecked(index == 2)
         self.pending_button.blockSignals(False)
@@ -497,7 +587,17 @@ class CharacterWorkspace(QWidget):
         self.refresh_navigation()
 
     def save_from_workspace(self):
-        if self.pages.currentIndex() == 2:
+        if self.library:
+            if not self.panel or not self.record:
+                return
+            if not self.panel.regions:
+                self._save_after_analyze = True
+                self.analyze_current()
+            elif self.page_dirty:
+                self.save_library_page()
+            else:
+                self.status.setText("当前页已经保存，无需重复保存。")
+        elif self.pages.currentIndex() == 2:
             self.save_all_review_edits()
         else:
             self.export_current()
@@ -538,15 +638,508 @@ class CharacterWorkspace(QWidget):
         return {"reading_order": self.order.currentData(), "margin_percent": self.margin.value(),
                 "ocr_threshold": self.ocr_threshold.value(), "ocr_model_id": self.ocr_model.currentData()}
 
+    def set_library_layout(self, active):
+        self.workflow_tabs.setVisible(not active)
+        self.task_records_button.setVisible(not active)
+        self.paths_widget.setVisible(not active)
+        self.project_actions.setVisible(active)
+        self.project_notice.hide()
+        self.file_label.setVisible(True)
+        self.context_panel.setVisible(not active)
+        controls = (self.analyze_button, self.export_button, self.batch_button)
+        for index, control in enumerate(controls):
+            self.action_row.removeWidget(control)
+            self.project_actions_layout.removeWidget(control)
+            self.project_page_actions.removeWidget(control)
+            if active:
+                self.project_page_actions.addWidget(control)
+            else:
+                self.action_row.insertWidget(index, control)
+        if active:
+            self.nav_widget.layout().setAlignment(Qt.AlignmentFlag.AlignCenter)
+        else:
+            self.nav_widget.layout().setAlignment(Qt.AlignmentFlag.AlignLeft)
+            self.context_layout.insertWidget(1, self.file_label)
+            self.context_layout.insertWidget(2, self.nav_widget)
+        self.page_filter.setVisible(not active)
+        self.analyze_button.setText("分字与识别" if active else "分字与识别当前页")
+        self.export_button.setText("提取并保存" if active else "保存校对并更新导出")
+        self.batch_button.setText("批量提取" if active else "批量提取并导出")
+
+    def _set_page_algorithm_selection(self, record):
+        """根据当前页记录恢复算法选择，没有记录时使用字库默认算法。"""
+        if not self.library:
+            return
+        defaults = self.library.data["bindings"]
+        for stage, combo in (("characters", self.project_segment), ("ocr", self.project_ocr)):
+            field = "algorithm_binding" if stage == "characters" else "recognition_binding"
+            binding = record.get(field) or defaults[stage]
+            index = combo.findData(binding.get("algorithm"))
+            if index >= 0:
+                blocked = combo.blockSignals(True)
+                combo.setCurrentIndex(index)
+                combo.blockSignals(blocked)
+
+    def segment_current(self):
+        """只执行当前页分字，保留文字识别为待处理状态。"""
+        if self.busy() or not self.library or not self.panel or not self.record:
+            return
+        source = Path(self.record["source"])
+        from .library_project import bound_algorithm
+        segment, recognition = self._project_bindings()
+        if self.panel.regions:
+            from .desktop import ask_message
+            if not ask_message(self, "重新分字", "重新分字会替换当前页字框和文字识别结果，是否继续？", "重新分字", "取消"):
+                return
+        index = self.current_index
+        old = deepcopy(self.record)
+
+        def job(task):
+            started = time.perf_counter()
+            task_checkpoint("开始读取初始化图", 图片=source)
+            image = read_text_image(source)
+            try:
+                implementation = bound_algorithm("characters", segment)
+                order = segment["params"].get("reading_order", old.get("reading_order", "vertical_rl"))
+                task.report(10, f"正在使用“{segment['display_name']}”分字")
+                regions = segment_page_regions(image, order, implementation, segment["params"])
+                for region in regions:
+                    region.label = "未识别"
+                    region.status = "待校对"
+                    region.recognition_score = 0.0
+                    region.manually_reviewed = False
+                    region.ocr_pending = True
+                result = deepcopy(old)
+                result["regions"] = [asdict(region) for region in regions]
+                result["algorithm_binding"] = deepcopy(segment)
+                result["recognition_binding"] = deepcopy(recognition)
+                result["reading_order"] = order
+                result["analyzed"] = True
+                result["pending_export"] = bool(result.get("exports"))
+                result["analysis_seconds"] = round(time.perf_counter() - started, 3)
+                return {"image": image, "record": result, "index": index, "operation": "segment"}
+            except BaseException:
+                image.close()
+                raise
+        self._start("segment", job, diagnostic=DiagnosticRun("单字提取", "分字", 图片=source,
+                    算法=segment["display_name"], 算法标识=segment["algorithm"]))
+
+    def recognize_current(self):
+        """只执行当前页文字识别，沿用已有字框。"""
+        if self.busy() or not self.library or not self.panel or not self.record:
+            return
+        if not self.panel.regions:
+            self.status.setText("请先点击“分字”，生成当前页字框。")
+            return
+        from .library_project import bound_algorithm
+        segment, recognition = self._project_bindings()
+        source = Path(self.record["source"])
+        index = self.current_index
+        old = deepcopy(self.record)
+        regions = regions_from_record({"regions": [asdict(region) for region in self.panel.regions]})
+        threshold = recognition["params"].get("ocr_threshold", self.library.character_parameters()["ocr_threshold"])
+        model_id = recognition["params"].get("ocr_model_id", DEFAULT_MODEL)
+
+        def job(task):
+            started = time.perf_counter()
+            image = read_text_image(source)
+            try:
+                implementation = bound_algorithm("characters", segment)
+                task.report(10, f"正在使用“{recognition['display_name']}”识别文字")
+                ocr_started = time.perf_counter()
+                recognize_for_review(image, regions, threshold, task.report, model_id,
+                                     getattr(implementation, "recognize_regions", recognize_regions))
+                write_timing("文字识别", source, time.perf_counter() - ocr_started,
+                             algorithm=model_info(model_id).name)
+                result = deepcopy(old)
+                result["regions"] = [asdict(region) for region in regions]
+                result["algorithm_binding"] = deepcopy(segment)
+                result["recognition_binding"] = deepcopy(recognition)
+                result["ocr_model"] = model_info(model_id).name
+                result["ocr_model_id"] = model_id
+                result["analyzed"] = True
+                result["pending_export"] = bool(result.get("exports"))
+                result["analysis_seconds"] = round(time.perf_counter() - started, 3)
+                return {"image": image, "record": result, "index": index, "operation": "recognize"}
+            except BaseException:
+                image.close()
+                raise
+        self._start("recognize", job, diagnostic=DiagnosticRun("单字提取", "文字识别", 图片=source,
+                                                                 模型=model_id, 字框数=len(regions)))
+
+    def _filter_project_files(self):
+        query = self.project_file_search.text().strip().casefold()
+        for row in range(self.project_files.count()):
+            item = self.project_files.item(row)
+            item.setHidden(query not in item.toolTip().casefold() and query not in self.files[row].name.casefold())
+        self.project_files.schedule_thumbnails()
+
+    def _select_project_file(self, index):
+        if index >= 0:
+            self.go_to(index)
+            self._sync_project_selection(scroll=False)
+
+    def _sync_project_selection(self, scroll=True):
+        blocked = self.project_files.blockSignals(True)
+        self.project_files.setCurrentRow(self.current_index)
+        current = self.project_files.currentItem()
+        if scroll and current and not current.isHidden():
+            self.project_files.scrollToItem(current)
+            self.project_files.schedule_thumbnails()
+        self.project_files.blockSignals(blocked)
+
+    def _refresh_project_file_states(self):
+        for row, source in enumerate(self.files):
+            item = self.project_files.item(row)
+            if item is None:
+                continue
+            record = self.records.get(self._project_source_keys[row])
+            state = ("未保存" if row == self.current_index and self.page_dirty else
+                     "已保存" if record and record.get("analyzed", True) else "待提取")
+            text = f"{item.toolTip()}\n{state}"
+            if item.text() != text:
+                item.setText(text)
+
+    def _project_bindings(self):
+        from .library_project import algorithm_parameters, published_binding
+        bindings = self.library.data["bindings"]
+        result = []
+        for stage, combo in (("characters", self.project_segment), ("ocr", self.project_ocr)):
+            identity = combo.currentData()
+            default = bindings[stage]
+            result.append(deepcopy(default) if identity == default["algorithm"] else
+                          published_binding(stage, identity, combo.currentText(), algorithm_parameters(stage, identity)))
+        return result
+
+    def _set_reference_enabled(self, enabled):
+        """切换当前会话的参考经文显示，不写入字库项目。"""
+        self._invalidate_reference_match()
+        blocked = self.reference_checkbox.blockSignals(True)
+        self.reference_checkbox.setChecked(bool(enabled))
+        self.reference_checkbox.blockSignals(blocked)
+        if not enabled:
+            self._reference_list_active = False
+            self._reference_list_valid = False
+            self._show_reference_view()
+        if self.panel and self.panel.library_review_layout:
+            self.panel.set_reference_candidates({}, enabled=enabled)
+
+    def _reference_toggled(self, enabled):
+        if not enabled:
+            if self._reference_drafts:
+                from .desktop import ask_message
+                if not ask_message(self, "关闭经文参考", "全库核对有未保存的修改。是否丢弃修改并关闭？",
+                                   "丢弃并关闭", "取消"):
+                    blocked = self.reference_checkbox.blockSignals(True)
+                    self.reference_checkbox.setChecked(True)
+                    self.reference_checkbox.blockSignals(blocked)
+                    return
+                self._reference_drafts.clear()
+            self.reference_matcher = None
+            self.reference_path = None
+            self._set_reference_enabled(False)
+            if self.library and self.panel:
+                self.status.setText("经文参考已关闭；识别结果和原图未改变。")
+            return
+        if not self.library or not self.panel or self.busy():
+            self._set_reference_enabled(False)
+            return
+        dialog = QFileDialog(self)
+        dialog.setOption(QFileDialog.Option.DontUseNativeDialog, True)
+        dialog.setWindowTitle("选择参考经文")
+        dialog.setFileMode(QFileDialog.FileMode.ExistingFile)
+        dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptOpen)
+        dialog.setNameFilters(["支持的经文文件 (*.txt *.doc *.docx *.docm *.rtf)",
+                               "所有文件 (*)"])
+        dialog.setLabelText(QFileDialog.DialogLabel.Accept, "选择")
+        dialog.setLabelText(QFileDialog.DialogLabel.Reject, "取消")
+        dialog.setLabelText(QFileDialog.DialogLabel.FileName, "文件名")
+        if not dialog.exec() or not dialog.selectedFiles():
+            self._set_reference_enabled(False)
+            return
+        path = Path(dialog.selectedFiles()[0])
+        if path.suffix.casefold() not in {".txt", ".doc", ".docx", ".docm", ".rtf"}:
+            self._set_reference_enabled(False)
+            self._message("参考经文格式不支持", "请选择 TXT、DOC、DOCX、DOCM 或 RTF 文件。")
+            return
+        if not self.panel or not self.record:
+            self._set_reference_enabled(False)
+            return
+        def job(task):
+            task.report(5, "正在读取参考经文")
+            text = read_reference(path)
+            task.report(45, "正在建立经文查找索引")
+            matcher = ReferenceMatcher(text)
+            task.report(100, "参考经文已载入")
+            return {"path": path, "matcher": matcher}
+
+        self._start("reference_load", job)
+
+    def _invalidate_reference_match(self):
+        self._reference_generation += 1
+        self._reference_pending = None
+
+    def _nearby_reference_records(self):
+        """只取附近已保存的 OCR 记录，不读取图片或调用识别。"""
+        keys = getattr(self, "_project_source_keys", ())
+        for offset in (-1, 1, -2, 2, -3, 3):
+            index = self.current_index + offset
+            record = self.records.get(keys[index]) if 0 <= index < len(keys) else None
+            if (record and record.get("analyzed", True) and record.get("regions")
+                    and record["reading_order"] == self.panel.reading_order):
+                yield record
+
+    @staticmethod
+    def _reference_record_bands(record):
+        numbered = number_character_regions(record["regions"], record["reading_order"],
+                                            box=itemgetter("x", "y", "width", "height"))
+        bands = group_reference_bands((code, "" if region.get("ocr_pending") else region["label"])
+                                      for region, code in numbered)
+        return numbered, bands
+
+    @staticmethod
+    def _nearby_reference_bands(records, count):
+        """本页有歧义时才对附近的已有识别记录分组。"""
+        nearby = []
+        for record in records:
+            _, bands = CharacterWorkspace._reference_record_bands(record)
+            if len(bands) == count:
+                nearby.append(bands)
+        return tuple(nearby)
+
+    def _refresh_reference_candidates(self):
+        self._invalidate_reference_match()
+        panel = self.panel
+        matcher = self.reference_matcher
+        if self._closing or not self.library or not panel or not panel.library_review_layout:
+            return
+        enabled = self.reference_checkbox.isChecked() and matcher is not None
+        panel.set_reference_candidates({}, enabled=enabled, loading=enabled and bool(panel.regions))
+        if not enabled or not panel.regions:
+            return
+        regions = tuple(panel.regions)
+        identities = tuple(region.uid for region in regions)
+        bands = group_reference_bands((code, "" if region.ocr_pending else region.label)
+                                      for code, region in zip(panel.preview.region_numbers, regions))
+        nearby_records = tuple(self._nearby_reference_records()) if len(bands) >= 2 else ()
+        source = self.record["source"]
+        generation = self._reference_generation
+
+        def job(_task):
+            started = time.perf_counter()
+            candidates = matcher.review_bands(bands, nearby=(
+                lambda: self._nearby_reference_bands(nearby_records, len(bands))) if nearby_records else ())
+            write_timing("经文匹配", source, time.perf_counter() - started,
+                         detail=f"{len(bands)} 列或行，{sum('character' in x for x in candidates.values())} 个候选")
+            return generation, {identities[row]: candidate for row, candidate in candidates.items()}
+
+        self._reference_pending = (generation, job)
+        self._start_reference_match()
+
+    def _start_reference_match(self):
+        if self._closing or self._reference_worker or not self._reference_pending:
+            return
+        generation, job = self._reference_pending
+        self._reference_pending = None
+        worker = self._reference_worker = CharacterTask(job, self)
+        worker.reference_generation = generation
+        worker.completed.connect(self._reference_match_completed)
+        worker.failed.connect(self._reference_match_failed)
+        worker.finished.connect(self._reference_match_finished)
+        worker.start()
+
+    def _reference_match_completed(self, result):
+        generation, candidates = result
+        if (not self._closing and generation == self._reference_generation
+                and self.panel and self.reference_checkbox.isChecked()):
+            self.panel.set_reference_candidates(candidates, enabled=True)
+
+    def _reference_match_failed(self, _message):
+        worker = self.sender()
+        if worker and worker.reference_generation == self._reference_generation and not self._closing and self.panel:
+            self.panel.set_reference_candidates({}, enabled=True)
+            self.panel.reference_hint.setText("经文参考：本页比对失败，识别文字未修改。")
+
+    def _reference_match_finished(self):
+        worker, self._reference_worker = self._reference_worker, None
+        if worker:
+            worker.deleteLater()
+        self._start_reference_match()
+
+    def _show_reference_view(self):
+        if self.panel and self.panel.library_review_layout:
+            active = self._reference_list_active and self._reference_list is not None
+            self.panel.result_pages.setCurrentIndex(int(active))
+            if active and not self._reference_list_valid:
+                self._reference_list.summary.setText("部分识别记录已更新，请重新核对。")
+                self._reference_list.setEnabled(False)
+            self.panel.reference_page_button.setChecked(not active)
+            self.panel.reference_library_button.setChecked(active)
+
+    def _show_page_reference_view(self):
+        self._reference_list_active = False
+        self._show_reference_view()
+
+    def _open_reference_library(self):
+        if self._reference_list_valid:
+            self._reference_list_active = True
+            self._show_reference_view()
+        else:
+            self._scan_reference_library()
+
+    def _scan_reference_library(self):
+        """用有效的已保存识别记录核对全库，并在需要时使用附近裁片佐证。"""
+        if self.busy() or not self.reference_matcher or not self.reference_checkbox.isChecked():
+            return
+        matcher, files, root = self.reference_matcher, tuple(self.files), self.output_root
+
+        def job(task):
+            started = time.perf_counter()
+            prepared = {}
+            unreadable = 0
+            for index, source in enumerate(files):
+                if index % 12 == 0:
+                    task.report(round(40 * index / max(1, len(files))), f"正在读取识别记录 {index + 1}/{len(files)}")
+                try:
+                    record = load_record(root, source)
+                    if record and record.get("analyzed", True) and record.get("regions"):
+                        numbered, bands = self._reference_record_bands(record)
+                        prepared[index] = record, numbered, bands
+                except (OSError, ValueError, KeyError, TypeError):
+                    unreadable += 1
+            entries = []
+            for processed, (index, (record, numbered, bands)) in enumerate(prepared.items()):
+                if processed % 12 == 0:
+                    task.report(40 + round(59 * processed / max(1, len(prepared))),
+                                f"正在核对经文 {processed + 1}/{len(prepared)}")
+
+                def nearby():
+                    return tuple(prepared[i][2] for i in range(index - 3, index + 4)
+                                 if i in prepared and i != index and len(prepared[i][2]) == len(bands)
+                                 and prepared[i][0]["reading_order"] == record["reading_order"])
+
+                results = matcher.review_bands(bands, nearby=nearby if len(bands) > 1 else ())
+                for row, (region, code) in enumerate(numbered):
+                    detail = results[row]
+                    if region.get("ocr_pending"):
+                        detail = {"status": "unknown", "reason": "该字框待重识别，请定位到原图处理。"}
+                    elif region.get("manually_reviewed"):
+                        detail = {"status": "confirmed"}
+                    entries.append({**detail, "key": (record["source"], region["uid"]), "code": code,
+                                    "label": region["label"], "pending": bool(region.get("ocr_pending")),
+                                    "timestamp": record["fingerprint"],
+                                    "thumbnail": region["uid"] in record.get("thumbnail_boxes", {})})
+            task.report(100, "全库经文核对完成")
+            write_timing("全库经文核对", None, time.perf_counter() - started,
+                         detail=f"{len(prepared)} 张，{len(entries)} 个字")
+            return {"entries": entries, "pages": len(prepared), "unreadable": unreadable,
+                    "total": len(files)}
+
+        self._start("reference_scan", job)
+
+    def _edit_reference_draft(self, entry, value):
+        if entry.get("pending") or self.busy():
+            return
+        label = value.strip()
+        if not label or label == "未识别":
+            self._reference_drafts.pop(entry["key"], None)
+        else:
+            self._reference_drafts[entry["key"]] = {"label": label, "status": "已确认",
+                                                  "original": entry["label"], "fingerprint": entry["timestamp"]}
+        self._reference_list.update_drafts(self._reference_drafts)
+
+    def _discard_reference_drafts(self):
+        if self.busy() or not self._reference_drafts:
+            return
+        from .desktop import ask_message
+        if ask_message(self, "丢弃全库核对修改", "是否丢弃全库核对中所有未保存的修改？", "丢弃", "取消"):
+            self._reference_drafts.clear()
+            self._reference_list.update_drafts(self._reference_drafts, refresh=True)
+
+    def _locate_reference_entry(self, source, uid):
+        if self.busy():
+            return
+        try:
+            index = self._project_source_keys.index(source)
+        except ValueError:
+            return
+        if index == self.current_index:
+            self._select_reference_region(uid)
+        else:
+            def load():
+                self._reference_locate_uid = uid
+                self.load_page(index)
+            if self._resolve_page_changes(load):
+                load()
+
+    def _select_reference_region(self, uid):
+        panel = self.panel
+        row = next((i for i, region in enumerate(panel.regions) if region.uid == uid), None)
+        if row is None:
+            self.status.setText("该字框已变化，请重新核对。")
+            return
+        panel.reference_filter.setCurrentIndex(0)
+        panel._preview_region_selected(row)
+        panel.preview.set_selected(row, {row})
+
+    def _save_reference_drafts(self, *, after=None, overwrite_sources=()):
+        if self.busy() or not self._reference_drafts:
+            return
+        if not self._resolve_page_changes(lambda: self._save_reference_drafts(after=after,
+                                                                            overwrite_sources=overwrite_sources)):
+            return
+        drafts = deepcopy(self._reference_drafts)
+        root, config = self.output_root, self.library.character_parameters()
+        self._after_reference_save = after
+
+        def job(task):
+            records = {}
+            failures = []
+            grouped = {}
+            for key, draft in drafts.items():
+                grouped.setdefault(key[0], {})[key[1]] = draft
+            for source, changes in grouped.items():
+                if task.isInterruptionRequested():
+                    break
+                try:
+                    record = load_record(root, Path(source))
+                    by_uid = {r["uid"]: r for r in record["regions"]} if record else {}
+                    if not record or any(uid not in by_uid or by_uid[uid]["label"] != draft["original"]
+                                         or by_uid[uid].get("ocr_pending")
+                                         or record["fingerprint"] != draft["fingerprint"]
+                                         for uid, draft in changes.items()):
+                        raise ValueError("识别记录已变化，请核对该页后再保存。")
+                    records[source] = record
+                except (OSError, ValueError, KeyError) as exc:
+                    failures.append({"source": source, "message": str(exc), "conflict": False})
+            valid = {key: change for key, change in drafts.items() if key[0] in records}
+            result = save_review_edits(root, records, valid, config, True, task.report,
+                                       task.isInterruptionRequested, overwrite_sources)
+            result["failed"].extend(failures)
+            return result
+
+        self._start("reference_save", job)
+
     def open_library(self, project):
-        from .library_project import algorithm_info, character_templates
+        from .library_project import ALGORITHMS, algorithm_info, character_templates
         self.library = project
+        self._set_reference_enabled(False)
+        self._reference_drafts.clear()
+        self._reference_locate_uid = None
+        self.reference_matcher = None
+        self.reference_path = None
         binding = project.data["bindings"]["characters"]
-        self.project_notice.setText(f"{project.name}    ·    {algorithm_info('characters', binding['algorithm'])[0]}")
-        self.project_notice.show()
-        self.template_controls.show()
-        self.ocr_threshold.show()
-        self.ocr_threshold_label.show()
+        for stage, combo in (("characters", self.project_segment), ("ocr", self.project_ocr)):
+            combo.clear()
+            for identity, (name, _) in ALGORITHMS[stage].items():
+                combo.addItem(name, identity)
+            identity = project.data["bindings"][stage]["algorithm"]
+            if combo.findData(identity) < 0:
+                combo.addItem(algorithm_info(stage, identity)[0], identity)
+            combo.setCurrentIndex(combo.findData(identity))
+        self.template_controls.hide()
+        self.ocr_threshold.hide()
+        self.ocr_threshold_label.hide()
         self.character_templates = character_templates(project.directory.parent)
         self.character_template.blockSignals(True)
         self.character_template.clear()
@@ -562,14 +1155,26 @@ class CharacterWorkspace(QWidget):
         self._clear_panel()
         self.record = None
         self.current_index = -1
+        self.page_dirty = False
+        self._saved_page = None
+        self._batch_completion = None
         self._review_checked.clear()
         self._review_errors.clear()
         self.source_root, self.output_root = project.initialized, project.characters
         self.source_edit.setText(str(self.source_root))
         self.output_edit.setText(str(self.output_root))
         self.files = project.cleanup_inputs()
+        self._project_source_keys = [str(source.resolve()) for source in self.files]
+        originals = {path.stem: path for path in project.originals}
+        blocked = self.project_files.blockSignals(True)
+        self.project_files.clear()
+        self.project_file_search.clear()
+        for source in self.files:
+            self.project_files.add_original(originals.get(source.stem, source), "待提取")
+        self.project_files.blockSignals(blocked)
         self.records = {}
         self._scan_records()
+        self._refresh_project_file_states()
         self.pages.setCurrentIndex(0)
         if self.files:
             self.load_page(0)
@@ -741,6 +1346,31 @@ class CharacterWorkspace(QWidget):
             task.report, task.isInterruptionRequested, overwrite_sources))
 
     def resolve_review_edits(self, continuation=None):
+        if self.library:
+            if self.busy() and self.page_dirty:
+                return False
+            resume = (lambda: self._resume_after_review(continuation)) if continuation else None
+            if not self._resolve_page_changes(resume):
+                return False
+            if not self._reference_drafts:
+                return True
+            box = QMessageBox(self)
+            box.setWindowTitle("全库核对尚未保存")
+            box.setText(f"还有 {len(self._reference_drafts)} 条修改，是否保存后继续？")
+            save = box.addButton("保存", QMessageBox.ButtonRole.AcceptRole)
+            discard = box.addButton("丢弃", QMessageBox.ButtonRole.DestructiveRole)
+            cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(cancel)
+            box.setEscapeButton(cancel)
+            box.exec()
+            if box.clickedButton() == discard:
+                self._reference_drafts.clear()
+                if self._reference_list:
+                    self._reference_list.update_drafts(self._reference_drafts, refresh=True)
+                return True
+            if box.clickedButton() == save:
+                self._save_reference_drafts(after=continuation)
+            return False
         self.pending_table.commit_editor()
         if self.busy() and self._kind == "review_save":
             self._after_review_save = continuation
@@ -768,6 +1398,10 @@ class CharacterWorkspace(QWidget):
             self.save_all_review_edits()
         return False
 
+    def _resume_after_review(self, continuation):
+        if self.resolve_review_edits(continuation):
+            continuation()
+
     def _format_changed(self):
         enabled = self.format_combo.currentData() in LAYERED_FORMATS
         self.white.setEnabled(enabled)
@@ -775,12 +1409,14 @@ class CharacterWorkspace(QWidget):
             self.white.setChecked(False)
         if self.panel:
             self.panel.output_format = self.format_combo.currentData()
-            self.panel.select_region(self.panel.region_list.currentRow())
+            if not self.library:
+                self.panel.select_region(self.panel.region_list.currentRow())
 
     def _preview_margin_changed(self):
         if self.panel:
             self.panel.preview_margin = self.margin.value()
-            self.panel.select_region(self.panel.region_list.currentRow())
+            if not self.library:
+                self.panel.select_region(self.panel.region_list.currentRow())
 
     def settings(self):
         if self.library:
@@ -908,14 +1544,26 @@ class CharacterWorkspace(QWidget):
     def busy(self):
         return self.task is not None
 
-    def _start(self, kind, job):
+    def _start(self, kind, job, *, diagnostic=None):
         if self.busy():
             return
         self._kind = kind
+        if diagnostic:
+            diagnostic.mark("界面启动任务")
+        if self.library:
+            self.library_progress.setValue(0)
+            if kind == "load":
+                from .desktop import ImageView
+                if self.panel:
+                    ImageView.set_loading(self.panel.preview, True)
+                else:
+                    self.placeholder.hide()
+                    self.loading_preview.show()
+                    self.loading_preview.set_loading(True)
         self.item_progress.setValue(0)
         if kind == "review_save":
             self.total_progress.setValue(0)
-        self.task = CharacterTask(job, self)
+        self.task = CharacterTask(job, self, diagnostic=diagnostic)
         self._tasks.append(self.task)
         self.task.progress.connect(self._progress)
         self.task.overall.connect(self._overall)
@@ -937,9 +1585,15 @@ class CharacterWorkspace(QWidget):
         if self._kind == "review_save":
             self.total_progress.setValue(value)
         self.status.setText(message)
+        if self.library and self._kind != "batch":
+            self.library_progress.setValue(value)
 
     def _overall(self, current, total, message):
         self.total_progress.setValue(round(current * 100 / max(1, total)))
+        if self.library:
+            self.library_progress.setValue(self.total_progress.value())
+            self.status.setText(f"{current} / {total} · {message}")
+            return
         row = self.log.rowCount()
         self.log.insertRow(row)
         name, _, detail = message.partition("：")
@@ -970,7 +1624,7 @@ class CharacterWorkspace(QWidget):
                     record = refresh_record_geometry(image, record)
                     write_thumbnails(image, record, root, task.isInterruptionRequested)
                     save_record(root, record)
-                elif record.get("thumbnail_version") != CHARACTER_CROP_VERSION:
+                elif not project and record.get("thumbnail_version") != CHARACTER_CROP_VERSION:
                     task.report(35, "更新单字居中预览，保留已有字框和校对")
                     write_thumbnails(image, record, root, task.isInterruptionRequested)
                     save_record(root, record)
@@ -981,50 +1635,107 @@ class CharacterWorkspace(QWidget):
         self._start("load", safe_job)
 
     def _clear_panel(self):
+        self._invalidate_reference_match()
         if self.panel:
-            self.panel.image.close()
+            if self._reference_list is not None and self.panel.isAncestorOf(self._reference_list):
+                self.panel.result_pages.removeWidget(self._reference_list)
+                self._reference_list.setParent(self)
+                self._reference_list.hide()
+            for control in (self.nav_widget, self.file_label):
+                if self.panel.isAncestorOf(control):
+                    self.context_layout.insertWidget(1, control)
+            self.panel.preview.release_source_image()
             self.host_layout.removeWidget(self.panel)
             self.panel.deleteLater()
             self.panel = None
         self.placeholder.setVisible(False)
 
-    def _show_page(self, image, record, index):
+    def _show_page(self, image, record, index, *, draft=False, diagnostic=None):
+        if diagnostic:
+            diagnostic.mark("开始清理上一版校对界面")
         self._clear_panel()
         self.current_index = index
+        if self.library:
+            record = {**record, "regions": ordered_character_records(record)}
         self.record = record
-        self.records[record["source"]] = record
+        self._set_page_algorithm_selection(record)
+        if not draft:
+            self.records[record["source"]] = record
+            self._saved_page = deepcopy(record) if self.library else None
+        self.page_dirty = draft
         source = Path(record["source"])
+        if diagnostic:
+            diagnostic.mark("开始创建校对面板", 字框数=len(record["regions"]), 图片尺寸=image.size)
         self.panel = self.panel_factory(image, regions_from_record(record),
             self.output_root / source.stem, source.stem, self.format_combo.currentData(),
             self.white.isChecked(), tuple(record["dpi"]), record["reading_order"], self.host,
-            workspace_mode=True, thumbnail_paths={r["uid"]: thumbnail_path(self.output_root, source, r["uid"])
+            workspace_mode=True, library_mode=self.library is not None,
+            thumbnail_paths={r["uid"]: thumbnail_path(self.output_root, source, r["uid"])
                 for r in record["regions"] if record.get("thumbnail_boxes", {}).get(r["uid"])
                 == [r["x"], r["y"], r["width"], r["height"]]
                 and record.get("thumbnail_version") == CHARACTER_CROP_VERSION})
+        if diagnostic:
+            diagnostic.mark("校对面板已创建，开始刷新布局")
         self.panel.preview.setMinimumSize(220, 180)
+        if self.library:
+            if diagnostic:
+                diagnostic.mark("开始填充识别结果表", 字框数=len(record["regions"]))
+            self.panel.arrange_library_review(self.file_label, self.nav_widget, self._page_threshold())
+            if diagnostic:
+                diagnostic.mark("识别结果表已填充", 字框数=self.panel.result_table.rowCount())
+            self.panel.reread_button.clicked.connect(self.reread_modified)
+            self.panel.reference_page_button.clicked.connect(self._show_page_reference_view)
+            self.panel.reference_library_button.clicked.connect(self._open_reference_library)
+            if self._reference_list is None:
+                self._reference_list = ReferenceReviewList(self)
+                self._reference_list.locate.connect(self._locate_reference_entry)
+                self._reference_list.edited.connect(self._edit_reference_draft)
+                self._reference_list.save_requested.connect(self._save_reference_drafts)
+                self._reference_list.discard_requested.connect(self._discard_reference_drafts)
+            self.panel.result_pages.addWidget(self._reference_list)
+            self._show_reference_view()
+            self._sync_project_selection()
+            self._refresh_project_file_states()
+        else:
+            self.panel.region_list.currentRowChanged.connect(lambda _row: self._update_export_preview())
+            self._preview_margin_changed()
+            self._update_export_preview()
         self.host_layout.addWidget(self.panel, 1)
-        self.panel.region_list.currentRowChanged.connect(lambda _row: self._update_export_preview())
-        self._preview_margin_changed()
-        self._update_export_preview()
         self.panel.review_changed.connect(self._panel_changed)
+        if self.library and self.reference_checkbox.isChecked():
+            self._refresh_reference_candidates()
+        if self.library and self._reference_locate_uid:
+            uid, self._reference_locate_uid = self._reference_locate_uid, None
+            self._select_reference_region(uid)
         if self._pending_uid:
             row = next((i for i, r in enumerate(self.panel.regions) if r.uid == self._pending_uid), -1)
             if row >= 0:
-                self.panel.region_list.setCurrentRow(row)
+                self.panel._preview_region_selected(row)
             self._pending_uid = None
         dpi = "缺失DPI：请在参数设置中指定" if record.get("dpi_missing") else f"{record['dpi'][0]:.2f} × {record['dpi'][1]:.2f} DPI"
-        self.file_label.setText(f"{source.name} · {image.width} × {image.height} 像素 · {dpi}")
+        self.file_label.setText((self.project_files.item(index).toolTip() + (" · 未保存" if draft else ""))
+                                if self.library else f"{source.name} · {image.width} × {image.height} 像素 · {dpi}")
+        self.file_label.setToolTip(self.file_label.text())
         model = record.get("ocr_model") or record.get("algorithm_binding", {}).get("ocr_model")
-        if record["regions"] and model:
+        if record["regions"] and model and not self.library:
             self.file_label.setText(f"{self.file_label.text()} · {model}")
         if sum(p.stem.casefold() == source.stem.casefold() for p in self.files) > 1:
             self.file_label.setText(self.file_label.text() + " · 目录内有同名不同格式图片，按独立文件翻页")
-        self.status.setText("已恢复校对记录，可继续审核。" if record["regions"] else "图片已载入。点击“分字与识别当前页”开始。")
+        action = self.analyze_button.text()
+        self.status.setText("已载入保存的提取结果。" if record.get("analyzed", True)
+                            else f"图片已载入。点击“{action}”开始。")
+        if self.library and not record.get("analyzed", True) and self.library.review_has_history(source):
+            self.status.setText("初始化图已更新。请点击“分字与识别”重新提取。")
         if not self.library and needs_resegmentation(record, image.size):
-            self.status.setText("旧版分字记录需要更新。点击“分字与识别当前页”重新生成单字框。")
+            self.status.setText("旧版分字记录需要更新。点击“分字与识别”重新生成单字框。")
 
     def _commit_text(self):
         if self.panel:
+            if self.library:
+                editor = QApplication.focusWidget()
+                if editor and self.panel.result_table.isAncestorOf(editor) and isinstance(editor, QLineEdit):
+                    editor.editingFinished.emit()
+                return
             row = self.panel.region_list.currentRow()
             if 0 <= row < len(self.panel.regions):
                 if self.panel.region_name.text().strip() != self.panel.regions[row].label:
@@ -1035,6 +1746,11 @@ class CharacterWorkspace(QWidget):
             return
         self.record["regions"] = [asdict(r) for r in self.panel.regions]
         self.record["pending_export"] = bool(self.record.get("exports"))
+        if self.library:
+            if self.reference_checkbox.isChecked():
+                self._refresh_reference_candidates()
+            self._update_page_dirty()
+            return
         self.records[self.record["source"]] = self.record
         try:
             save_record(self.output_root, self.record)
@@ -1052,38 +1768,162 @@ class CharacterWorkspace(QWidget):
         if self.panel and not self.busy():
             self.panel.undo_review()
 
+    def _page_threshold(self):
+        saved = self.record.get("recognition_binding", {}).get("params", {})
+        return saved.get("ocr_threshold", self.library.character_parameters()["ocr_threshold"])
+
+    def _update_page_dirty(self):
+        self.page_dirty = (self.record.get("analyzed", True) != self._saved_page.get("analyzed", True)
+                           or self.panel.regions != regions_from_record(self._saved_page)
+                           or self.record.get("algorithm_binding", {}).get("algorithm")
+                           != self._saved_page.get("algorithm_binding", {}).get("algorithm")
+                           or self.record.get("recognition_binding", {}).get("algorithm")
+                           != self._saved_page.get("recognition_binding", {}).get("algorithm"))
+        name = self.project_files.item(self.current_index).toolTip()
+        self.file_label.setText(name + (" · 未保存" if self.page_dirty else ""))
+        self.file_label.setToolTip(self.file_label.text())
+        pending = sum(region.ocr_pending for region in self.panel.regions)
+        if pending:
+            self.status.setText(f"{pending} 个字框待重识别。保存时会先识别这些字框。")
+        else:
+            self.status.setText("当前页有未保存的修改。" if self.page_dirty else "当前页已恢复到载入状态。")
+        self._refresh_project_file_states()
+        self.refresh_navigation()
+
+    def _stop_page_spinner(self):
+        from .desktop import ImageView
+        self.loading_preview.set_loading(False)
+        self.loading_preview.hide()
+        if self.panel:
+            ImageView.set_loading(self.panel.preview, False)
+        else:
+            self.placeholder.show()
+
+    def _resolve_page_changes(self, continuation):
+        self._commit_text()
+        if not self.page_dirty:
+            return True
+        box = QMessageBox(self)
+        box.setWindowTitle("当前页尚未保存")
+        box.setText("是否保存当前页的分字和文字识别结果？")
+        save = box.addButton("保存", QMessageBox.ButtonRole.AcceptRole)
+        discard = box.addButton("丢弃", QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        if box.clickedButton() == discard:
+            self.record = deepcopy(self._saved_page)
+            self.panel.regions = regions_from_record(self.record)
+            self.panel.preview.confidence_threshold = self._page_threshold()
+            self.panel._review_undo.clear()
+            self.panel.refresh_table()
+            if self.reference_checkbox.isChecked():
+                self._refresh_reference_candidates()
+            self._update_page_dirty()
+            return True
+        if box.clickedButton() == save:
+            self.save_library_page(after=continuation)
+        return False
+
+    def reread_modified(self, _checked=False, *, after=None):
+        if self.busy() or not self.panel:
+            return
+        targets = [region for region in regions_from_record(self.record) if region.ocr_pending]
+        if not targets:
+            return
+        from .library_project import bound_algorithm
+        image = self.panel.image
+        binding = self.record.get("algorithm_binding") or self.library.data["bindings"]["characters"]
+        model_id = self.record.get("ocr_model_id") or self.library.data["bindings"]["ocr"]["params"]["ocr_model_id"]
+        threshold = self._page_threshold()
+
+        def job(task):
+            implementation = bound_algorithm("characters", binding)
+            task.report(0, f"正在重识别 {len(targets)} 个字框")
+            recognize_for_review(image, targets, threshold, task.report, model_id,
+                                 getattr(implementation, "recognize_regions", recognize_regions))
+            task.report(100, "已完成局部重识别")
+            return {"recognized_regions": targets, "after": after}
+
+        self._start("reread", job)
+
+    def save_library_page(self, *, after=None, overwrite=False, confirmed=False):
+        if self.busy() or not self.panel or not self.page_dirty:
+            return
+        self._commit_text()
+        if any(region.ocr_pending for region in self.panel.regions):
+            self.reread_modified(after=lambda: self.save_library_page(after=after))
+            return
+        low = sum(self.panel._confidence(region)[0].startswith("低置信") for region in self.panel.regions)
+        if low and not confirmed:
+            from .desktop import ask_message
+            if not ask_message(self, "保存当前页", f"当前页有 {low} 个低置信结果，是否仍然保存？",
+                               "仍然保存", "返回校对"):
+                if not self.panel.reference_enabled:
+                    self.panel.confidence_filter.setCurrentIndex(2)
+                return
+        self._after_page_save = after
+        image, record, root = self.panel.image, deepcopy(self.record), self.output_root
+        config = self.library.character_parameters()
+        previous = {region.uid: region for region in regions_from_record(self._saved_page)}
+        changed = {region.uid for region in self.panel.regions if region.uid not in previous or
+                   (region.boundary_mode, region.polygon) !=
+                   (previous[region.uid].boundary_mode, previous[region.uid].polygon)}
+
+        def job(task):
+            paths = sync_exports(image, record, root, config, True, task.report,
+                                 task.isInterruptionRequested, overwrite)
+            record.update(include_pending=True, pending_export=False, analyzed=True)
+            try:
+                write_thumbnails(image, record, root, reuse=True, changed_uids=changed)
+            except OSError:
+                # 缩略图可重建，已提交的单字图片仍须写入校对记录。
+                record.pop("thumbnail_version", None)
+                record.pop("thumbnail_boxes", None)
+            save_record(root, record)
+            return {"record": record, "count": len(paths)}
+
+        self._start("save_page", job)
+
     def analyze_current(self):
         if self.busy() or not self.panel:
             return
-        if not self.resolve_review_edits(self.analyze_current):
+        if not self.library and not self.resolve_review_edits(self.analyze_current):
             return
         self._commit_text()
         source = Path(self.record["source"])
-        if self.record["regions"] or self.library and self.library.review_has_history(source):
+        if self.record["regions"] or self.page_dirty or self.library and self.library.review_has_history(source):
             from .desktop import ask_message
             if not ask_message(self, "重新分字与识别", "重新分析会替换当前字框和校对结果，是否继续？", "重新分析", "取消"):
                 return
         root, order, index = self.output_root, self.order.currentData(), self.current_index
         project = self.library
+        options = {}
         if project:
-            order = project.character_parameters()["reading_order"]
+            segment, recognition = self._project_bindings()
+            order = segment["params"].get("reading_order", order)
+            options = {"binding": segment, "recognition": recognition}
         previous_exports = deepcopy(self.record.get("exports", {}))
         model_id = self.ocr_model.currentData()
-        if project and not self.record["regions"] and project.review_has_history(source):
-            from .character_project import record_path
-            old_record = json.loads(record_path(root, source).read_text(encoding="utf-8"))
-            previous_exports = old_record.get("exports", {})
+        if project:
+            model_id = recognition["params"]["ocr_model_id"]
+            if not self.record["regions"]:
+                old_record = project.old_review_record(source)
+                if old_record:
+                    previous_exports = old_record.get("exports", {})
         def job(task):
             started = time.perf_counter()
             analyze = project.analyze if project else analyze_page
-            model_options = {"ocr_model_id": model_id} if not project and model_id != DEFAULT_MODEL else {}
+            model_options = options if project or model_id == DEFAULT_MODEL else {"ocr_model_id": model_id}
             image = None
             try:
                 image, record = analyze(source, order, task.report, task.isInterruptionRequested, **model_options)
                 record["exports"] = previous_exports
                 record["pending_export"] = bool(previous_exports)
-                write_thumbnails(image, record, root, task.isInterruptionRequested)
-                save_record(root, record)
+                if not project:
+                    write_thumbnails(image, record, root, task.isInterruptionRequested)
+                    save_record(root, record)
                 write_timing("单字提取", source, time.perf_counter() - started,
                              algorithm=model_info(model_id).name, 参数={"ocr_model_id": model_id})
                 return {"image": image, "record": record, "index": index}
@@ -1094,7 +1934,8 @@ class CharacterWorkspace(QWidget):
                 if image is not None:
                     image.close()
                 raise
-        self._start("analyze", job)
+        self._start("analyze", job, diagnostic=DiagnosticRun("单字提取", "分字与识别", 图片=source,
+                    算法=options.get("binding", {}).get("display_name", "默认分字算法")))
 
     def export_current(self, overwrite=False, automatic=False):
         if self.busy() or not self.panel or not self.record:
@@ -1121,18 +1962,28 @@ class CharacterWorkspace(QWidget):
     def batch_export(self):
         if self.busy() or not self.files:
             return
-        if not self.resolve_review_edits(self.batch_export):
+        if not self.library and not self.resolve_review_edits(self.batch_export):
             return
         self._commit_text()
-        from .desktop import ask_message
-        if not ask_message(self, "自动批量提取并导出",
-            f"将处理当前目录中的 {len(self.files)} 张图片（不含子目录）。\n"
-            "已有校对记录会复用，含整列长框的旧版记录除外，这些页面会重新分字与识别。\n"
-            "未识别字先以“未识别”命名，完成后进入补名清单。\n"
-            "已存在且不属于本项目的文件会报告冲突，不自动覆盖。", "开始批量处理", "取消"):
-            return
+        from .desktop import ask_message, batch_existing_choice
         files, root, config = list(self.files), self.output_root, self.settings()
-        project = self.library
+        if self.library:
+            if self._reference_drafts:
+                self.status.setText("请先保存全库核对修改，再开始批量提取。")
+                return
+            existing = sum(key in self.records and self.records[key].get("analyzed", True)
+                           for key in self._project_source_keys)
+            replace = batch_existing_choice(self, len(files), existing,
+                "将替换已有分字框、文字校对和对应单字图片。")
+            if replace is None:
+                return
+            self._start_library_batch(replace)
+            return
+        elif not ask_message(self, "批量提取并导出",
+            f"将处理当前目录中的 {len(files)} 张图片（不含子目录）。\n"
+            "已有校对记录会复用，未识别字先以“未识别”命名。\n"
+            "已存在且不属于本项目的文件会报告冲突。", "开始批量处理", "取消"):
+            return
         self.log.setRowCount(0)
         def job(task):
             started = time.perf_counter()
@@ -1144,19 +1995,16 @@ class CharacterWorkspace(QWidget):
                 model_id = config.get("ocr_model_id", DEFAULT_MODEL)
                 try:
                     record = load_record(root, source)
-                    if project and record is None and project.review_has_history(source):
-                        raise ValueError("初始化图已有更新，请在工作台确认后重新分字，以保留原有导出。")
-                    stale = not project and record is not None and needs_resegmentation(record, record.get("size", (0, 0)))
+                    stale = record is not None and needs_resegmentation(record, record.get("size", (0, 0)))
                     if stale:
                         task.report(5, f"{source.name}：更新旧版单字边界，保留校对结果")
                         image = read_text_image(source)
                         record = refresh_record_geometry(image, record)
                     elif record is None or not record.get("regions") and record.get("analyzed") is False:
                         previous_exports = record.get("exports", {}) if record else {}
-                        analyze = project.analyze if project else analyze_page
-                        model_options = {"ocr_model_id": model_id} if not project and model_id != DEFAULT_MODEL else {}
-                        image, record = analyze(source, config["reading_order"], task.report,
-                                                task.isInterruptionRequested, **model_options)
+                        model_options = {"ocr_model_id": model_id} if model_id != DEFAULT_MODEL else {}
+                        image, record = analyze_page(source, config["reading_order"], task.report,
+                                                     task.isInterruptionRequested, **model_options)
                         record["exports"] = previous_exports
                         record["pending_export"] = bool(previous_exports)
                     else:
@@ -1204,14 +2052,94 @@ class CharacterWorkspace(QWidget):
                     "elapsed": time.perf_counter() - started, "total": len(files)}
         self._start("batch", job)
 
+    def _start_library_batch(self, replace):
+        if not self._resolve_page_changes(lambda: self._start_library_batch(replace)):
+            return
+        project = self.library
+        files, root = list(self.files), self.output_root
+        segment, recognition = self._project_bindings()
+        config = project.character_parameters()
+        order = segment["params"].get("reading_order", config["reading_order"])
+        model = recognition["display_name"]
+
+        def job(task):
+            started = time.perf_counter()
+            completed, skipped, failures = 0, 0, []
+            for index, source in enumerate(files, 1):
+                if task.isInterruptionRequested():
+                    break
+                image = None
+                item_start = time.perf_counter()
+                state = "完成"
+                try:
+                    task.report(0, f"{index} / {len(files)} · 正在处理 {source.name}")
+                    old = load_record(root, source)
+                    if not replace and old and old.get("analyzed", True):
+                        skipped += 1
+                        state = "已跳过"
+                    else:
+                        previous = old or project.old_review_record(source)
+                        def report(value, message):
+                            task.report(value, f"{index} / {len(files)} · {source.name} · {message}")
+                        task_checkpoint("开始处理批量页面", 图片=source, 张号=index, 总张数=len(files))
+                        image, record = project.analyze(source, order, report,
+                                                        task.isInterruptionRequested, segment, recognition)
+                        record["exports"] = previous.get("exports", {}) if previous else {}
+                        sync_exports(image, record, root, config, True, report, task.isInterruptionRequested)
+                        record.update(include_pending=True, pending_export=False, analyzed=True)
+                        try:
+                            write_thumbnails(image, record, root)
+                        except OSError:
+                            record.pop("thumbnail_version", None)
+                            record.pop("thumbnail_boxes", None)
+                        save_record(root, record)
+                        completed += 1
+                except CharacterCancelled:
+                    state = "已取消"
+                    break
+                except Exception as exc:
+                    state = "失败"
+                    failures.append(f"{source.name}：{exc}")
+                    task_checkpoint("批量页面处理失败", 图片=source, 异常堆栈=traceback.format_exc())
+                finally:
+                    if image is not None:
+                        image.close()
+                    elapsed = time.perf_counter() - item_start
+                    write_timing("单字提取", source, elapsed, algorithm=model, status=state)
+                task.overall.emit(index, len(files), f"{source.name} · {state} · {elapsed:.2f} 秒")
+            return {"library_batch": True, "completed": completed, "skipped": skipped, "failed": failures,
+                    "cancelled": task.isInterruptionRequested(), "elapsed": time.perf_counter() - started}
+
+        self._start("batch", job, diagnostic=DiagnosticRun("单字提取", "批量提取", 目录=root,
+                    算法=segment["display_name"]))
+
     def _completed(self, result):
         if self._closing:
             if "image" in result:
                 result["image"].close()
             return
+        diagnostic = self.task.diagnostic
+        if diagnostic:
+            diagnostic.mark("界面收到后台结果", 已取消=bool(result.get("cancelled")))
         self.task.wait()
+        if diagnostic:
+            diagnostic.mark("后台线程已结束")
         kind = self._kind
         self.task = None
+        if kind == "reference_load":
+            if result.get("cancelled"):
+                self._set_reference_enabled(False)
+                self.status.setText("已取消载入参考经文。")
+            else:
+                self.reference_matcher = result["matcher"]
+                self.reference_path = result["path"]
+                self._refresh_reference_candidates()
+                self.status.setText("参考经文已载入。鼠标悬停候选可看上下文，双击候选可填入识别文字框。")
+            self.refresh_navigation()
+            return
+        if self.library:
+            self._complete_library_task(kind, result, diagnostic=diagnostic)
+            return
         if result.get("review_save"):
             self.records.update(result["records"])
             for key in result["saved"]:
@@ -1238,8 +2166,8 @@ class CharacterWorkspace(QWidget):
             self._scan_records()
             failures = result["failed"]
             message = ("批量已取消" if result["cancelled"] else "全部图片处理完成")
-            message += f"：成功 {len(result['records'])}/{result['total']}，失败 {len(failures)}，总耗时 {result['elapsed']:.2f} 秒。"
-            self.status.setText(message + "请先补充未识别字，再切换“全部图片”逐页审核。")
+            message += f"：成功 {len(result['records'])}/{result['total']}，跳过 {result.get('skipped', 0)}，失败 {len(failures)}，总耗时 {result['elapsed']:.2f} 秒。"
+            self.status.setText(message + "请先补充未识别字，再逐页审核。")
             self.batch_summary.setText(message)
             self.pending_button.setChecked(True)
             self.refresh_pending()
@@ -1255,7 +2183,9 @@ class CharacterWorkspace(QWidget):
             self.status.setText("任务已取消。已完成的导出和校对记录予以保留。")
             self._next_index = None
         elif "image" in result:
-            self._show_page(result["image"], result["record"], result["index"])
+            self._show_page(result["image"], result["record"], result["index"], diagnostic=diagnostic)
+            if diagnostic:
+                diagnostic.mark("字框界面刷新完成")
             if kind == "analyze":
                 self.status.setText(f"当前图片分字识别完成，耗时 {result['record']['analysis_seconds']:.2f} 秒。")
         elif kind == "export":
@@ -1289,7 +2219,130 @@ class CharacterWorkspace(QWidget):
                 continuation, self._after_review_save = self._after_review_save, None
                 continuation()
 
+    def _complete_library_task(self, kind, result, *, diagnostic=None):
+        if kind == "load":
+            self._stop_page_spinner()
+        after = None
+        if result.get("cancelled") and kind != "batch":
+            self._after_page_save = None
+            if kind == "reference_scan":
+                self._show_reference_view()
+                self.status.setText("已取消全库经文核对。")
+                if self._batch_completion and self.current_index >= 0:
+                    self._batch_completion += " 全库经文核对已取消。"
+                    after = lambda: self.load_page(self.current_index)
+            else:
+                self.status.setText("任务已取消。")
+        elif kind in ("load", "analyze", "segment", "recognize"):
+            self._show_page(result["image"], result["record"], result["index"],
+                            draft=kind != "load", diagnostic=diagnostic)
+            if diagnostic:
+                diagnostic.mark("字框界面刷新完成")
+            if kind in ("analyze", "segment", "recognize"):
+                elapsed = result["record"].get("analysis_seconds", 0)
+                operation = {"analyze": "分字与识别", "segment": "分字", "recognize": "文字识别"}[kind]
+                self.status.setText(f"当前页{operation}完成，耗时 {elapsed:.2f} 秒。请核对后保存。")
+                if self._save_after_analyze and kind == "analyze":
+                    self._save_after_analyze = False
+                    self.save_library_page()
+            elif self._batch_completion:
+                self.status.setText(self._batch_completion)
+                self._batch_completion = None
+        elif kind == "reread":
+            updates = {region.uid: region for region in result["recognized_regions"]}
+            self.panel._remember_review()
+            self.panel.regions = [updates.get(region.uid, region) for region in self.panel.regions]
+            self.panel.refresh_table()
+            self._panel_changed()
+            self.status.setText(f"已重识别 {len(updates)} 个修改的字框。")
+            after = result["after"]
+        elif kind == "save_page":
+            was_reference_list_open = self._reference_list_active
+            self._reference_list_valid = False
+            self.record = result["record"]
+            self.records[self.record["source"]] = self.record
+            self._saved_page = deepcopy(self.record)
+            self.panel.regions = regions_from_record(self.record)
+            self.panel._review_undo.clear()
+            self.panel.refresh_table()
+            if self.reference_checkbox.isChecked():
+                self._refresh_reference_candidates()
+            self._update_page_dirty()
+            self.status.setText(f"当前页已保存，共 {result['count']} 个单字。")
+            after, self._after_page_save = self._after_page_save, None
+            self._show_reference_view()
+            if was_reference_list_open and after is None:
+                after = self._scan_reference_library
+        elif kind == "reference_scan":
+            self._reference_list_valid = True
+            self._reference_list_active = True
+            suffix = f" · {result['unreadable']} 张读取失败" if result['unreadable'] else ""
+            summary = f"已核对 {result['pages']}/{result['total']} 张 · {len(result['entries'])} 个字{suffix}"
+            self._reference_list.set_results(result["entries"], self._reference_drafts, self.output_root,
+                                             result["pages"], summary)
+            self._reference_list.setEnabled(True)
+            self._show_reference_view()
+            self.status.setText(self._batch_completion or summary)
+            if self._batch_completion:
+                if self.current_index >= 0:
+                    after = lambda: self.load_page(self.current_index)
+                else:
+                    self._batch_completion = None
+        elif kind == "reference_save":
+            self.records.update(result["records"])
+            saved_keys = set(result["saved"])
+            for key in saved_keys:
+                self._reference_drafts.pop(key, None)
+            if self.record and self.record["source"] in result["records"]:
+                self.record = {**result["records"][self.record["source"]]}
+                self.record["regions"] = ordered_character_records(self.record)
+                self._saved_page = deepcopy(self.record)
+                self.panel.regions = regions_from_record(self.record)
+                self.panel._review_undo.clear()
+                self.panel.refresh_table()
+                self._refresh_reference_candidates()
+            regions_saved = {(source, region["uid"]): region for source, record in result["records"].items()
+                             for region in record["regions"]}
+            for entry in self._reference_list.entries:
+                if entry["key"] in saved_keys:
+                    region = regions_saved[entry["key"]]
+                    entry.update(status="confirmed", label=region["label"], character="", excerpt="", reason="")
+            self._reference_list.set_results(self._reference_list.entries, self._reference_drafts, self.output_root,
+                                             0, self._reference_list.summary.text())
+            continuation, self._after_reference_save = self._after_reference_save, None
+            self.status.setText(f"已保存 {len(result['saved'])} 条，剩余 {len(self._reference_drafts)} 条待保存。")
+            if result["failed"]:
+                self._message("部分核对修改未保存", "\n".join(
+                    f"{Path(f['source']).name}：{f['message']}" for f in result["failed"][:12]))
+                conflicts = tuple(f["source"] for f in result["failed"] if f["conflict"])
+                if conflicts:
+                    from .desktop import ask_message
+                    if ask_message(self, "目标文件已存在", "是否覆盖涉及冲突的目标文件？", "覆盖", "取消"):
+                        after = lambda: self._save_reference_drafts(after=continuation, overwrite_sources=conflicts)
+            elif not self._reference_drafts and not result["cancelled"]:
+                after = continuation
+        elif kind == "batch":
+            self._reference_list_valid = False
+            self.records.clear()
+            self._scan_records()
+            self._refresh_project_file_states()
+            message = "批量已取消" if result["cancelled"] else "批量提取完成"
+            self._batch_completion = (f"{message}，成功 {result['completed']} 张，跳过 {result['skipped']} 张，"
+                                      f"失败 {len(result['failed'])} 张，总耗时 {result['elapsed']:.2f} 秒。")
+            self.status.setText(self._batch_completion)
+            if result["failed"]:
+                self._message("部分图片未完成", "\n".join(result["failed"][:20]))
+            if not result["cancelled"] and self.reference_matcher and self.reference_checkbox.isChecked():
+                after = self._scan_reference_library
+            elif self.current_index >= 0:
+                after = lambda: self.load_page(self.current_index)
+        self.refresh_navigation()
+        if after:
+            after()
+
     def _failed(self, message):
+        if self.task.diagnostic:
+            self.task.diagnostic.mark("界面收到后台错误", 错误=message)
         self.task.wait()
         kind = self._kind
         target = self._next_index
@@ -1298,6 +2351,38 @@ class CharacterWorkspace(QWidget):
         self._next_index = None
         if kind == "review_save":
             self._after_review_save = None
+        if kind == "reference_load":
+            self.reference_matcher = None
+            self.reference_path = None
+            self._set_reference_enabled(False)
+            self.status.setText("参考经文读取失败；现有识别结果未修改。")
+            self.refresh_navigation()
+            self._message("无法读取参考经文", message)
+            return
+        if kind == "reference_scan":
+            batch_completion, self._batch_completion = self._batch_completion, None
+            self._show_reference_view()
+            self.status.setText(batch_completion or "全库经文核对失败。")
+            self.refresh_navigation()
+            self._message("全库经文核对失败", message)
+            if batch_completion and self.current_index >= 0:
+                self._batch_completion = batch_completion
+                self.load_page(self.current_index)
+            return
+        if self.library:
+            if kind == "load":
+                self._stop_page_spinner()
+                self._batch_completion = None
+            after, self._after_page_save = self._after_page_save, None
+            self.status.setText("任务失败：" + message)
+            self.refresh_navigation()
+            if kind == "save_page" and "目标文件已存在或被外部修改" in message:
+                from .desktop import ask_message
+                if ask_message(self, "单字文件已存在", message, "覆盖", "取消"):
+                    self.save_library_page(after=after, overwrite=True, confirmed=True)
+                return
+            self._message("单字任务未完成", message)
+            return
         self.status.setText("任务失败：" + message)
         self.refresh_navigation()
         if kind == "export" and "目标文件已存在或被外部修改" in message:
@@ -1338,6 +2423,12 @@ class CharacterWorkspace(QWidget):
         if self.busy() or index == self.current_index or not 0 <= index < len(self.files):
             return
         self._commit_text()
+        if self.library:
+            if self._resolve_page_changes(lambda: self.load_page(index)):
+                self.load_page(index)
+            else:
+                self.refresh_navigation()
+            return
         if self.record and self.record.get("pending_export") and self.record.get("exports"):
             self._next_index = index
             self.export_current(automatic=True)
@@ -1353,16 +2444,33 @@ class CharacterWorkspace(QWidget):
         self.jump_spin.setValue(max(1, self.current_index + 1))
         self.jump_spin.blockSignals(False)
         self.jump_spin.setEnabled(not busy and total > 0)
+        self.reference_checkbox.setEnabled(not busy and self.library is not None)
         eligible = self._eligible()
         self.previous_button.setEnabled(not busy and any(i < self.current_index for i in eligible))
         self.next_button.setEnabled(not busy and any(i > self.current_index for i in eligible))
-        self.analyze_button.setEnabled(not busy and self.panel is not None)
+        self.analyze_button.setEnabled(not busy and self.panel is not None
+                                       and (not self.library or self.pages.currentIndex() == 0))
         self.export_button.setEnabled(not busy and self.panel is not None
                                       and bool(self.panel.regions or self.record.get("exports")))
         if self.pages.currentIndex() == 2:
             self.export_button.setEnabled(not busy and bool(self._review_drafts))
         self.batch_button.setEnabled(not busy and bool(total and self.output_root))
-        self.cancel_button.setEnabled(busy)
+        library_mode = self.library is not None
+        progress_visible = busy and (not library_mode or self._kind != "load")
+        can_cancel = progress_visible and self._kind != "load"
+        for widget in self.legacy_bars:
+            widget.setVisible(progress_visible and not library_mode)
+        self.library_progress.setVisible(progress_visible and library_mode)
+        progress_line = self.library_progress.parentWidget()
+        cancel_parent = progress_line if library_mode else self.bars_widget
+        if self.cancel_button.parentWidget() is not cancel_parent:
+            if library_mode:
+                progress_line.layout().addWidget(self.cancel_button, 0, 1)
+            else:
+                self.bars_widget.layout().addWidget(self.cancel_button)
+        self.cancel_button.setVisible(can_cancel)
+        self.cancel_button.setEnabled(can_cancel)
+        self.bars_widget.setVisible(progress_visible and not library_mode)
         for control in (self.order, self.format_combo, self.margin, self.scope, self.unify, self.missing_dpi):
             control.setEnabled(not busy)
         self.white.setEnabled(not busy and self.format_combo.currentData() in LAYERED_FORMATS)
@@ -1373,15 +2481,27 @@ class CharacterWorkspace(QWidget):
         self.ocr_threshold.setEnabled(not busy)
         self.ocr_model.setEnabled(not busy)
         if self.library:
+            self.export_button.setEnabled(not busy and self.page_dirty)
+            self.segment_button.setEnabled(not busy and self.panel is not None)
+            self.ocr_button.setEnabled(not busy and self.panel is not None and bool(self.panel.regions))
+            for control in (self.project_segment, self.project_ocr, self.reference_checkbox,
+                            self.project_file_search, self.project_files):
+                control.setEnabled(not busy)
             for control in (self.format_combo, self.white, self.unify, self.dpi,
                             self.missing_dpi, self.fallback_dpi):
                 control.setEnabled(False)
+        else:
+            self.segment_button.setEnabled(False)
+            self.ocr_button.setEnabled(False)
         self._update_review_actions()
         if self.panel:
             self.panel.setEnabled(not busy)
             self.panel.details_widget.setEnabled(not busy)
 
     def refresh_pending(self):
+        if self.library:
+            self.refresh_navigation()
+            return
         self.pending_table.commit_editor()
         selected = (self._review_key(self.pending_table.currentRow())
                     if 0 <= self.pending_table.currentRow() < len(getattr(self, "_pending_entries", [])) else None)
@@ -1485,7 +2605,7 @@ class CharacterWorkspace(QWidget):
         index, order, region = self._pending_entries[row]
         self.pages.setCurrentIndex(0)
         if index == self.current_index and self.panel:
-            self.panel.region_list.setCurrentRow(order)
+            self.panel._preview_region_selected(order)
         else:
             self._pending_uid = region["uid"]
             self.go_to(index)
@@ -1501,10 +2621,14 @@ class CharacterWorkspace(QWidget):
 
     def shutdown(self):
         self._closing = True
+        self._invalidate_reference_match()
+        if self._reference_worker:
+            self._reference_worker.wait()
         QApplication.instance().removeEventFilter(self)
         if self.task:
             self.task.requestInterruption()
             self.task.wait()
         self._commit_text()
         self.persist_settings()
+        self.project_files.wait_for_thumbnail()
         self._clear_panel()

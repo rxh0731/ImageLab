@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -27,6 +28,39 @@ class DesktopLauncherTests(unittest.TestCase):
             error.assert_not_called()
             self.assertIn("启动完成", log.read_text(encoding="utf-8"))
             self.assertIn("诊断信息", log.read_text(encoding="utf-8"))
+            self.assertIn("桌面事件循环已返回", log.read_text(encoding="utf-8"))
+
+    def test_fatal_exit_in_child_keeps_checkpoint_and_thread_tracebacks(self):
+        with TemporaryDirectory() as temporary:
+            log = Path(temporary) / "desktop.log"
+            program = """
+import os
+from pathlib import Path
+import sys
+from threading import Event, Thread
+from app import launcher
+from app.diagnostics import DiagnosticRun
+
+def waiting_worker():
+    Event().wait()
+
+def simulated_desktop():
+    Thread(target=waiting_worker, daemon=True).start()
+    DiagnosticRun('test-workspace', 'test-operation').mark('before-abort')
+    os.abort()
+
+launcher.LOG_FILE = Path(sys.argv[1])
+launcher._run_desktop = simulated_desktop
+launcher.main()
+"""
+            result = subprocess.run([sys.executable, "-c", program, str(log)],
+                                    cwd=launcher.ROOT, capture_output=True, timeout=20)
+            self.assertNotEqual(result.returncode, 0)
+            text = log.read_text(encoding="utf-8")
+            self.assertIn("before-abort", text)
+            self.assertIn("simulated_desktop", text)
+            self.assertIn("waiting_worker", text)
+            self.assertNotIn("桌面事件循环已返回", text)
 
     def test_import_failure_is_logged_and_reported_instead_of_disappearing(self):
         with TemporaryDirectory() as temporary:

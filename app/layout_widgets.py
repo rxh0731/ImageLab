@@ -1,9 +1,52 @@
-"""用于桌面工作台的分页控件。"""
+"""用于桌面工作台的分页和进度控件。"""
 from math import ceil
 
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout, QHeaderView,
-    QLabel, QListWidget, QPushButton, QTableWidget, QWidget)
+from PySide6.QtGui import QPainter
+from PySide6.QtWidgets import (QAbstractItemView, QGridLayout, QHBoxLayout, QHeaderView,
+    QLabel, QListWidget, QProgressBar, QPushButton, QSizePolicy, QTableWidget, QWidget)
+
+
+class TaskProgressMessage(QLabel):
+    """居中显示单行进度提示，长消息可悬停查看。"""
+
+    def setText(self, text):  # noqa: N802
+        super().setText(text)
+        self.setToolTip(text)
+
+    def paintEvent(self, event):  # noqa: N802
+        rect = self.contentsRect().adjusted(8, 0, -8, 0)
+        text = " ".join(self.text().splitlines())
+        text = self.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, max(0, rect.width()))
+        with QPainter(self) as painter:
+            painter.setPen(self.palette().color(self.foregroundRole()))
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+
+
+class TaskProgressLine(QWidget):
+    """让任务提示与进度条共用一行，取消按钮放在右侧。"""
+
+    def __init__(self, message, cancel=None):
+        super().__init__()
+        row = QGridLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setHorizontalSpacing(8)
+        row.setColumnStretch(0, 1)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 100)
+        self.bar.setFixedHeight(26)
+        self.bar.setTextVisible(False)
+        self.bar.setStyleSheet("QProgressBar::chunk { background:#286451; }")
+        row.addWidget(self.bar, 0, 0)
+        self.bar.hide()
+        self.message = TaskProgressMessage()
+        self.message.setText(message)
+        self.message.setStyleSheet("background:transparent;")
+        self.message.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.message.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        row.addWidget(self.message, 0, 0)
+        if cancel is not None:
+            row.addWidget(cancel, 0, 1)
 
 
 class PageControls(QWidget):
@@ -87,6 +130,7 @@ class PagedCharacterList(QListWidget):
         # 普通十二字页可一次看完，较长页面可切换分组。
         self.page_size = 12
         self.page = 0
+        self.hide_single_page_controls = False
         self.pages = PageControls(self.change_page)
         self.pages.previous.setText("上一组")
         self.pages.next.setText("下一组")
@@ -112,6 +156,8 @@ class PagedCharacterList(QListWidget):
         for row in range(start, min(self.count(), start + self.page_size)):
             self.item(row).setSizeHint(QSize(width, 58))
         self.pages.update_page(self.page, self.page_size, self.count())
+        if self.hide_single_page_controls:
+            self.pages.setVisible(self.count() > self.page_size)
         self.horizontalScrollBar().setValue(0)
 
     def setCurrentRow(self, row, *args):  # noqa: N802

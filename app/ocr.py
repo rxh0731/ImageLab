@@ -90,11 +90,13 @@ def decode_ctc(predictions: np.ndarray, characters: list[str]) -> list[tuple[str
     result = []
     for sequence in predictions:
         indices = sequence.argmax(axis=1)
-        confidence = sequence.max(axis=1)
         selected = indices != 0
         selected[1:] &= indices[1:] != indices[:-1]
-        text = "".join(characters[int(index)] for index in indices[selected]).strip()
-        score = float(confidence[selected].mean()) if np.any(selected) else 0.0
+        steps = np.flatnonzero(selected)
+        emitted = indices[steps]
+        text = "".join(characters[int(index)] for index in emitted).strip()
+        # 最大值已由索引确定，只读取保留下来的时间步，避免再扫描整个字典。
+        score = float(sequence[steps, emitted].mean()) if steps.size else 0.0
         result.append((text, score))
     return result
 
@@ -148,7 +150,9 @@ class CharacterRecognizer:
     def __init__(self, model_path: Path, *, model_name=MODEL_NAME, model_sha256=MODEL_SHA256) -> None:
         import onnxruntime as ort
         options = ort.SessionOptions()
-        options.intra_op_num_threads = min(4, os.cpu_count() or 1)
+        is_v6_medium = model_sha256 == MODEL_SHA256
+        options.intra_op_num_threads = min(8 if is_v6_medium else 4, os.cpu_count() or 1)
+        self.inference_threads = options.intra_op_num_threads
         options.inter_op_num_threads = 1
         options.log_severity_level = 3
         self.model_name = model_name
@@ -158,6 +162,9 @@ class CharacterRecognizer:
         self.model_path = model_path
         self.runtime_version = ort.__version__
         self.lock = Lock()
+        if is_v6_medium:
+            # 仅缓存识别文字与置信度，保留约两千字大页及其复核结果，不缓存像素。
+            self.prediction_cache_limit = 8192
         self._prediction_cache = OrderedDict()
         self._prediction_cache_hits = 0
         inputs = self.session.get_inputs()
@@ -181,8 +188,11 @@ class CharacterRecognizer:
             width = max(320, max(widths))
             normalized = np.zeros((len(batch), 3, 48, width), np.float32)
             for index, (img, resized_width) in enumerate(zip(batch, widths)):
-                resized = cv2.resize(img, (resized_width, 48)).astype(np.float32) / 127.5 - 1.0
-                normalized[index, :, :, :resized_width] = resized.transpose(2, 0, 1)
+                resized = cv2.resize(img, (resized_width, 48))
+                target = normalized[index, :, :, :resized_width]
+                target[:] = resized.transpose(2, 0, 1)
+                target /= 127.5
+                target -= 1.0
             try:
                 with self.lock:
                     # 保留原有批次形状和预处理方式。
@@ -224,6 +234,7 @@ class CharacterRecognizer:
         return {"engine": f"{self.model_name} · ONNX Runtime · CPU", "model_path": str(self.model_path),
                 "sha256": self.model_sha256, "dictionary_size": len(self.characters) - 2,
                 "runtime_version": self.runtime_version,
+                "inference_threads": self.inference_threads,
                 "providers": self.session.get_providers()}
 
 

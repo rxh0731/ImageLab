@@ -15,6 +15,7 @@ from PIL import ImageChops, ImageDraw
 
 from .exporting import export_image, normalize_format
 from .character_cache import CLEANUP_CACHE, CleanupDecision
+from ..polygon_spacing import fit_with_spacing
 
 
 @dataclass
@@ -122,6 +123,13 @@ def is_long_page(width: int, height: int, reading_order: str) -> bool:
     return across > 0 and along >= 8000 and along >= across * 2.2
 
 
+def _ink_projection(mask: np.ndarray, axis: int) -> np.ndarray:
+    """对八位墨迹掩膜计算精确整数投影。"""
+    if mask.shape[axis] > np.iinfo(np.int32).max // 255:
+        return mask.sum(axis=axis)
+    return cv2.reduce(mask, axis, cv2.REDUCE_SUM, dtype=cv2.CV_32S).reshape(-1)
+
+
 def _segment_long_page(binary: np.ndarray, reading_order: str, projection_gap_scale: float,
                        fragment_gap_scale: float, minimum_ink_scale: float) -> list[CharacterRegion] | None:
     """
@@ -141,7 +149,7 @@ def _segment_long_page(binary: np.ndarray, reading_order: str, projection_gap_sc
                          interpolation=cv2.INTER_AREA)
     reduced *= 255
 
-    primary_profile = reduced.sum(axis=0 if vertical else 1)
+    primary_profile = _ink_projection(reduced, 0 if vertical else 1)
     primary_length = primary_profile.size
     primary_runs = _projection_runs(
         primary_profile,
@@ -166,7 +174,7 @@ def _segment_long_page(binary: np.ndarray, reading_order: str, projection_gap_sc
             crop = reduced[:, cell_start:cell_end]
         else:
             crop = reduced[cell_start:cell_end, :]
-        secondary_profile = crop.sum(axis=1 if vertical else 0)
+        secondary_profile = _ink_projection(crop, 1 if vertical else 0)
         glyph_scale = max(8.0, typical_width)
         secondary_runs = _projection_runs(
             secondary_profile,
@@ -258,7 +266,7 @@ def _polygon_mask(size: tuple[int, int], polygons, offset: tuple[int, int]) -> I
     return mask
 
 
-def _fit_separating_polygon(target: np.ndarray, foreign: np.ndarray) -> list[tuple[int, int]] | None:
+def _fit_separating_polygon(target: np.ndarray, foreign: np.ndarray, clearances=(3, 1, 0)) -> list[tuple[int, int]] | None:
     """
     邻字笔画侵入矩形时，在边缘切出凹口。
     各扫描线以本字墨迹限制切入距离。
@@ -282,7 +290,7 @@ def _fit_separating_polygon(target: np.ndarray, foreign: np.ndarray) -> list[tup
     _, components = cv2.connectedComponents(foreign.astype(np.uint8), connectivity=8)
     labels = components[yy, xx]
     component_pixels = [np.flatnonzero(labels == label) for label in np.unique(labels)]
-    for clearance in (3, 1, 0):
+    for clearance in clearances:
         # 留一个空白像素时，边界要越过墨迹一个像素。
         limits = [np.maximum(0, capacity - clearance) for capacity in capacities]
         feasible = np.stack([distance + clearance <= limit[line]
@@ -341,10 +349,23 @@ def _separate_region(region: CharacterRegion, labels: np.ndarray,
     if not np.any(foreign):
         return
     region.needs_review = True
-    points = _fit_separating_polygon(assigned == index, foreign)
-    if points:
-        region.boundary_mode = "polygon"
-        region.polygon = [(region.x + px, region.y + py) for px, py in points]
+    target = assigned == index
+    points = _fit_separating_polygon(target, foreign)
+    if points is None:
+        return
+    # 已在原多边形内的未归属墨点可能是细笔或淡墨，移动边界时一并保护。
+    unassigned = (area != 0) & (assigned < 0)
+    if np.any(unassigned):
+        height, width = area.shape
+        with _polygon_mask((width, height), [points], (0, 0)) as mask:
+            target |= unassigned & (np.asarray(mask) > 0)
+    spaced = fit_with_spacing(labels, (x, y, area.shape[1], area.shape[0]),
+                              target, _fit_separating_polygon)
+    if spaced is not None:
+        (x, y, region.width, region.height), points = spaced
+        region.x, region.y = x + offset[0], y + offset[1]
+    region.boundary_mode = "polygon"
+    region.polygon = [(region.x + px, region.y + py) for px, py in points]
 
 
 def _repair_long_page_crossings(binary: np.ndarray,
@@ -506,7 +527,7 @@ def _layout_regions(binary: np.ndarray, reading_order: str,
     glyph_size = max(8., float(np.percentile(np.maximum(stats[substantial, 2],
                                                        stats[substantial, 3]), 80)))
     primary = 0 if reading_order == "vertical_rl" else 1
-    primary_profile = binary.sum(axis=primary)
+    primary_profile = _ink_projection(binary, primary)
     primary_runs = _projection_runs(primary_profile, max(20, int(primary_profile.size * .025)),
                                     gap_scale=projection_gap_scale)
     if primary_runs:
@@ -519,9 +540,11 @@ def _layout_regions(binary: np.ndarray, reading_order: str,
     def partition(box, depth=0):
         x0, y0, x1, y1 = box
         crop = binary[y0:y1, x0:x1]
-        if int(crop.sum()) < round(max(500, int(binary.size * .00001)) * minimum_ink_scale):
+        ink_count = int(primary_profile.sum(dtype=np.int64)) if depth == 0 else cv2.countNonZero(crop)
+        if ink_count < round(max(500, int(binary.size * .00001)) * minimum_ink_scale):
             return
-        profiles = (crop.sum(axis=0), crop.sum(axis=1))
+        profiles = tuple(primary_profile if depth == 0 and axis == primary else _ink_projection(crop, axis)
+                         for axis in (0, 1))
         xp, yp = [np.flatnonzero(p >= max(12, int(p.max() * .04))) for p in profiles]
         # 局部分组接近正常字形尺寸时，内部空隙通常属于偏旁之间的空白。
         # 「施」「非」等笔画不相连的字应保留为一个字。
@@ -652,7 +675,13 @@ def segment_characters(alpha: np.ndarray, reading_order: str = "vertical_rl", *,
     mask = np.asarray(alpha)
     if mask.ndim != 2:
         raise ValueError("文字掩膜必须是单通道图像")
-    binary = (mask > 0).astype(np.uint8)
+    return _segment_binary((mask > 0).astype(np.uint8), reading_order, projection_gap_scale,
+                           fragment_gap_scale, minimum_ink_scale)
+
+
+def _segment_binary(binary: np.ndarray, reading_order: str, projection_gap_scale: float = 1.0,
+                    fragment_gap_scale: float = 1.0, minimum_ink_scale: float = 1.0):
+    """使用已二值化的掩膜分组，供两套分字算法共用。"""
     height, width = binary.shape
     adaptive = _segment_long_page(binary, reading_order, projection_gap_scale,
                                   fragment_gap_scale, minimum_ink_scale)
@@ -873,7 +902,7 @@ def safe_label(label: str, fallback: str = "未识别") -> str:
 CHARACTER_CROP_VERSION = 5
 # 需要重新生成候选字框时递增分割版本。
 # 边界格式变化时，旧校对记录的文字可能仍有效，因此分割版本独立于像素缓存版本。
-SEGMENTATION_VERSION = 5
+SEGMENTATION_VERSION = 7
 
 
 def effective_character_image(image: Image.Image) -> tuple[Image.Image, bool]:

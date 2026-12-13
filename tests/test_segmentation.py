@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 from PIL import Image
 
+from app import segmentation, taishan_segmentation
 from app.exporting import read_text_image
 from app.segmentation import (CharacterRegion, crop_character, export_character_regions,
                               segment_characters, trim_character_transparency,
@@ -12,6 +13,28 @@ from app.segmentation import (CharacterRegion, crop_character, export_character_
 
 
 class CharacterSegmentationTests(unittest.TestCase):
+    def test_taishan_recovered_stroke_padding_stops_at_ink_and_adjacent_box(self):
+        for obstruction, expected in (("blank", 64), ("box", 63), ("ink", 62)):
+            with self.subTest(obstruction=obstruction):
+                mask = np.zeros((120, 145), dtype=np.uint8)
+                mask[14:45, 27:70] = 1
+                mask[56:61, 28:72] = 1
+                mask[68:99, 85:122] = 1
+                if obstruction == "ink":
+                    mask[62, 64] = 1
+                original = [(20, 10, 60, 40), (78 if obstruction == "box" else 81, 63, 55, 40)]
+                for reading_order, image, coords in (
+                    ("vertical_rl", mask, original),
+                    ("horizontal_lr", mask.T.copy(), [(y, x, h, w) for x, y, w, h in original]),
+                ):
+                    regions = [CharacterRegion(*box) for box in coords]
+                    first, second = taishan_segmentation._expand_boundary_strokes(image, regions, reading_order)
+                    actual = (first.x, first.y, first.width, first.height)
+                    expected_box = (20, 10, 60, expected - 10) if reading_order == "vertical_rl" else (
+                        10, 20, expected - 10, 60)
+                    self.assertEqual(actual, expected_box)
+                    self.assertEqual((second.x, second.y, second.width, second.height), coords[1])
+
     def assert_whole_glyphs(self, truth, regions):
         """检查每个有标签的字形都被一个裁切结果完整覆盖，且没有混入邻字。"""
         self.assertEqual(len(regions), int(truth.max()))
@@ -306,6 +329,28 @@ class CharacterSegmentationTests(unittest.TestCase):
             self.assertEqual(crop.getpixel((25, 40))[3], 255)
             self.assertEqual(crop.getpixel((75, 40))[3], 0)
         image.close()
+
+    def test_automatic_polygon_adds_clearance_at_the_edge_of_the_original_box(self):
+        labels = np.zeros((104, 122), dtype=np.int32)
+        labels[17:87, 20:52] = 1
+        labels[48:56, 52:90] = 1
+        labels[24:34, 66:105] = 2
+        labels[63:72, 71:105] = 2
+        labels[27:31, 64:66] = 2
+        labels[28:30, 62:64] = 2
+        labels[58, 45] = 3
+        owners = np.array([-1, 0, 1, -1])
+        for implementation in (segmentation, taishan_segmentation):
+            with self.subTest(implementation=implementation.__name__):
+                region = implementation.CharacterRegion(14, 12, 76, 80)
+                implementation._separate_region(region, labels, owners, 0)
+                self.assertEqual(region.boundary_mode, "polygon")
+                with implementation._polygon_mask((122, 104), [region.polygon], (0, 0)) as mask:
+                    included = np.asarray(mask) > 0
+                    np.testing.assert_array_equal(included & (labels > 0), (labels == 1) | (labels == 3))
+                    self.assertTrue(included[50, 90:94].all())
+                    self.assertTrue(included[44:48, 73].all())
+                    self.assertFalse(included[28, 58:62].any())
 
     def test_polygon_excludes_multiple_edge_intrusions_with_transparent_padding(self):
         # 两个相邻笔尖在不同高度穿入同一条边，本字另有一笔在两处之间伸到边缘。

@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier, Event
 import unittest
 from unittest.mock import patch
 
@@ -10,10 +11,12 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 from PIL import Image, ImageDraw
 from PySide6.QtWidgets import QApplication
-from PySide6.QtCore import QPointF
+from PySide6.QtCore import QPointF, QTimer
 from PySide6.QtTest import QTest
 
 import app.desktop as desktop
+from app import taishan_cleanup
+from app.library_project import LibraryProject, algorithm_parameters
 from app.processing import (_refine_faint_stroke_edges, _remove_white_long_page_background,
                             _restore_source_strokes, process_image)
 from app.xiefuping_cleanup import remove_distant_specks
@@ -424,6 +427,230 @@ class ImageLabRegressions(unittest.TestCase):
             self.assertEqual(actual.mode, "RGBA")
             self.assertEqual(actual.n_frames, 1)
 
+    def test_taishan_cleanup_does_not_replace_full_result_with_its_preview(self):
+        source = self.make_source()
+        output = self.root / "taishan"
+        with patch.object(Image.Image, "thumbnail", side_effect=AssertionError("意外生成缩略图")):
+            result = taishan_cleanup.process_image(
+                source, output, "book", "conservative", True,
+                output_format="png", generate_preview=False,
+            )
+        full = output / result["enhanced"]
+        self.assertEqual(Path(result["preview_path"]), full)
+        with Image.open(full) as actual, Image.open(source) as original:
+            self.assertEqual(actual.size, original.size)
+            self.assertEqual(actual.mode, "RGBA")
+            self.assertAlmostEqual(actual.info["dpi"][0], result["dpi"], places=1)
+
+    def test_project_batch_saves_finished_pixels_without_a_working_tiff(self):
+        self.make_source("原图.jpg")
+        identity = "cleanup-shiefuping-v2"
+        binding = {"algorithm": identity, "template": "测试", "params": algorithm_parameters("cleanup", identity)}
+        bindings = {"cleanup": binding, "characters": {"algorithm": "characters-shiefuping-v1",
+                    "template": "测试", "params": {}}}
+        project = LibraryProject.create(self.root / "字库", "测试", self.source_root, False,
+            {"format": "png", "width": 600, "height": 600, "dpi": 300}, bindings, lambda *_: None)
+        source, = project.originals
+        params = project.cleanup_parameters(source)
+        worker = desktop.BatchWorker([source], project.original, project.initialized,
+                                     params["image_type"], params["mode"], params["keep_faint"], params)
+        worker.library = project
+        summaries = []
+        worker.completed.connect(summaries.append)
+        with patch("app.processing.export_image", side_effect=AssertionError("批量抠图写入了中间图")):
+            worker.run()
+        self.assertEqual(summaries[0]["failed"], [])
+        self.assertEqual(summaries[0]["succeeded"], 1)
+        result = project.result_path(source)
+        self.assertEqual(result.suffix, ".png")
+        self.assertEqual(list(project.initialized.iterdir()), [result])
+        with Image.open(project.working_result(source)) as saved, Image.open(source) as original:
+            self.assertEqual(saved.mode, "RGBA")
+            self.assertAlmostEqual(saved.info["dpi"][0], original.info["dpi"][0], delta=.0127)
+            pixels = np.array(saved)
+            ink = pixels[:, :, 3] > 0
+            self.assertTrue(ink.any())
+            np.testing.assert_array_equal(pixels[:, :, :3][ink], np.array(original)[ink])
+
+    def test_project_batch_runs_images_concurrently_and_reports_each_source(self):
+        self.make_source("first.jpg")
+        self.make_source("second.tif")
+        self.make_source("third.png")
+        identity = "cleanup-shiefuping-v2"
+        bindings = {"cleanup": {"algorithm": identity, "template": "测试",
+                                "params": algorithm_parameters("cleanup", identity)},
+                    "characters": {"algorithm": "characters-shiefuping-v1", "template": "测试", "params": {}}}
+        project = LibraryProject.create(self.root / "字库", "并行", self.source_root, False,
+            {"format": "png", "width": 600, "height": 600, "dpi": 300}, bindings, lambda *_: None)
+        first, second, existing = project.originals
+        project.result_path(existing).write_bytes(b"existing")
+        params = project.cleanup_parameters()
+        worker = desktop.BatchWorker([first, second, existing, first], project.original,
+                                     project.initialized, params["image_type"], params["mode"],
+                                     params["keep_faint"], params)
+        worker.library = project
+        gate = Barrier(2, timeout=5)
+        process = worker._run_library_item
+
+        def run_together(*args):
+            gate.wait()
+            return process(*args)
+
+        summaries, details, progress = [], [], []
+        worker.completed.connect(summaries.append)
+        worker.item_finished.connect(lambda name, message: details.append((name, message)))
+        worker.overall_progress.connect(lambda index, total, _name: progress.append((index, total)))
+        with patch.object(desktop, "_batch_memory_budget", return_value=2**30), \
+                patch.object(desktop.os, "cpu_count", return_value=4), \
+                patch.object(worker, "_run_library_item", side_effect=run_together):
+            worker.run()
+
+        self.assertEqual(summaries[0]["failed"], [])
+        self.assertEqual(summaries[0]["succeeded"], 2)
+        self.assertEqual(summaries[0]["skipped"], 2)
+        self.assertEqual(progress, [(1, 4), (2, 4), (3, 4), (4, 4)])
+        self.assertCountEqual([name for name, text in details if "处理完成" in text], [first.name, second.name])
+        self.assertCountEqual([name for name, text in details if "已跳过" in text], [existing.name, first.name])
+        self.assertEqual(project.result_path(existing).read_bytes(), b"existing")
+        self.assertTrue(all(project.cleanup_record(source).get("result") for source in (first, second)))
+
+    def test_project_batch_updates_both_previews_before_the_next_image_finishes(self):
+        self.make_source("first.jpg")
+        with Image.new("RGB", (333, 222), (238, 217, 172)) as image:
+            ImageDraw.Draw(image).rectangle((40, 40, 260, 180), fill=(40, 30, 20))
+            image.save(self.source_root / "second.png", dpi=(600, 600))
+        identity = "cleanup-shiefuping-v2"
+        bindings = {"cleanup": {"algorithm": identity, "template": "测试",
+                                "params": algorithm_parameters("cleanup", identity)},
+                    "characters": {"algorithm": "characters-shiefuping-v1", "template": "测试", "params": {}}}
+        project = LibraryProject.create(self.root / "字库", "同步预览", self.source_root, False,
+            {"format": "png", "width": 600, "height": 600, "dpi": 300}, bindings, lambda *_: None)
+        first, second = project.originals
+        window = desktop.MainWindow()
+        self.addCleanup(window.close)
+        window.open_library_stage(project, 0)
+        self.assertTrue(window.preview_worker.wait(5000))
+        window.resize(1280, 720)
+        window.show()
+        self.qt_app.processEvents()
+        self.assertEqual(window.original_filename.text(), first.name)
+        self.assertEqual(window.cleaned_filename.text(), "")
+        for filename in (window.original_filename, window.cleaned_filename):
+            panel = filename.parentWidget()
+            self.assertTrue(filename.isVisible())
+            self.assertAlmostEqual(filename.mapTo(panel, filename.rect().center()).x(),
+                                   panel.rect().center().x(), delta=1)
+        buttons = (window.cleanup_review_button, window.cleanup_delete_button,
+                   window.reset_view_button, window.previous_button, window.next_button)
+        self.assertEqual([button.text() for button in buttons], ["保存", "删除", "", "上一张", "下一张"])
+        self.assertFalse(window.reset_view_button.icon().isNull())
+        self.assertEqual(window.reset_view_button.toolTip(), "重置视图 · 适合窗口")
+        self.assertEqual(window.reset_view_button.accessibleName(), "重置视图")
+        self.assertTrue(all(button.isVisible() for button in buttons))
+        centers = [button.mapTo(window, button.rect().center()) for button in buttons]
+        self.assertEqual(len({center.y() for center in centers}), 1)
+        self.assertEqual([center.x() for center in centers], sorted(center.x() for center in centers))
+        navigation = window.cleanup_project_navigation
+        self.assertEqual(window.cleanup_review_button.mapTo(navigation, window.cleanup_review_button.rect().topLeft()).x(), 0)
+        self.assertAlmostEqual(window.reset_view_button.mapTo(navigation, window.reset_view_button.rect().center()).x(),
+                               navigation.rect().center().x(), delta=1)
+        self.assertEqual(window.cleanup_paging.mapTo(navigation, window.cleanup_paging.rect().topRight()).x(),
+                         navigation.rect().right())
+        self.assertFalse(window.export_button.isVisible())
+        self.assertFalse(window.cleanup_pages.tabBar().isVisible())
+        release_second = Event()
+        process_item = desktop.BatchWorker._run_library_item
+
+        def process(worker, source, binding, params):
+            if source == second and not release_second.wait(10):
+                raise RuntimeError("等待检查第一张预览超时")
+            return process_item(worker, source, binding, params)
+
+        with patch.object(desktop, "_batch_memory_budget", return_value=2**30), \
+                patch.object(desktop.os, "cpu_count", return_value=4), \
+                patch.object(desktop.BatchWorker, "_run_library_item", process), \
+                patch.object(desktop, "show_message"):
+            window.batch_button.click()
+            try:
+                for _ in range(500):
+                    self.qt_app.processEvents()
+                    if window.cleaned_view._high_res_source == project.result_path(first):
+                        break
+                    QTest.qWait(10)
+                self.assertTrue(window.batch_worker.isRunning())
+                self.assertEqual(window.original_view._high_res_source, first)
+                self.assertEqual(window.cleaned_view._high_res_source, project.result_path(first))
+                self.assertEqual(window.current_index, 0)
+                self.assertEqual(window.progress_bar.value(), 50)
+                self.assertFalse(window.progress_bar.isHidden())
+                self.assertTrue(window.cancel_batch_button.isVisible())
+                self.assertTrue(window.cancel_batch_button.isEnabled())
+                self.assertLess(window.progress_bar.geometry().right(), window.cancel_batch_button.x())
+                self.assertEqual(window.status.geometry().center(), window.progress_bar.geometry().center())
+                self.assertEqual(window.progress_bar.x(), 0)
+                self.assertEqual(window.cancel_batch_button.geometry().right(),
+                                 window.progress_bar.parentWidget().rect().right())
+                self.assertFalse(window.cleaned_view.eraser_target)
+                self.assertFalse(window.cleanup_review_button.isEnabled())
+            finally:
+                release_second.set()
+                self.assertTrue(window.batch_worker.wait(10000))
+                self.qt_app.processEvents()
+
+        self.assertEqual(window.original_view._high_res_source, second)
+        self.assertEqual(window.cleaned_view._high_res_source, project.result_path(second))
+        self.assertEqual(window.original_view.source_size, (333, 222))
+        self.assertEqual(window.cleaned_view.source_size, (333, 222))
+        self.assertAlmostEqual(window.cleaned_view.image_dpi, 600, places=1)
+        self.assertAlmostEqual(window.original_view.zoom, window.cleaned_view.zoom)
+        self.assertEqual(window.current_index, 1)
+        self.assertEqual(window.cleanup_project_files.currentRow(), 1)
+        self.assertEqual(window.cleanup_log.rowCount(), 0)
+        self.assertTrue(window.progress_bar.isHidden())
+        self.assertTrue(window.cancel_batch_button.isHidden())
+        self.assertTrue(window.cleanup_review_button.isEnabled())
+        self.assertTrue(window.current_saved)
+        self.assertEqual(window.original_filename.text(), second.name)
+        self.assertEqual(window.cleaned_filename.text(), project.result_path(second).name)
+        window.original_view.set_view_state(window.original_view.zoom * 2, QPointF(30, 40))
+        window.cleaned_view.set_view_state(window.cleaned_view.zoom * 2, QPointF(-20, 50))
+        window.reset_view_button.click()
+        fit_scale = min(window.original_view.fit_scale(), window.cleaned_view.fit_scale())
+        for view in (window.original_view, window.cleaned_view):
+            self.assertAlmostEqual(view.zoom, fit_scale)
+            self.assertEqual(view.pan, QPointF())
+        window.cleanup_review_button.click()
+        self.assertTrue(project.cleanup_record(second)["reviewed"])
+
+        window.previous_button.click()
+        self.assertEqual(window.original_filename.text(), first.name)
+        self.assertTrue(window.progress_bar.isHidden())
+        self.assertTrue(window.original_view._loading_timer.isActive())
+        self.assertTrue(window.cleaned_view._loading_timer.isActive())
+        self.assertTrue(window.preview_worker.wait(5000))
+        self.qt_app.processEvents()
+        self.assertFalse(window.original_view._loading_timer.isActive())
+        self.assertTrue(window.cleaned_view._loading_timer.isActive())
+        self.assertTrue(window.preview_worker.wait(5000))
+        self.qt_app.processEvents()
+        self.assertFalse(window.cleaned_view._loading_timer.isActive())
+        self.assertTrue(window.progress_bar.isHidden())
+        result_name = project.result_path(first).name
+        self.assertEqual(window.cleaned_filename.text(), result_name)
+
+        edited = window._ensure_edited_image()
+        self.assertIsNotNone(edited)
+        ys, xs = np.nonzero(np.asarray(edited.getchannel("A")))
+        y, x = ys[len(ys) // 2], xs[len(xs) // 2]
+        rect = window.cleaned_view._image_rect()
+        point = QPointF(rect.left() + (x + .5) * rect.width() / edited.width,
+                        rect.top() + (y + .5) * rect.height() / edited.height)
+        window.erase_processed_stroke(point, point)
+        self.assertEqual(window.cleaned_filename.text(), f"{result_name}（未保存）")
+        with patch.object(desktop, "ask_message", return_value=True):
+            self.assertTrue(window.save_current())
+        self.assertEqual(window.cleaned_filename.text(), result_name)
+
     def test_batch_skips_existing_outputs_without_processing_or_overwriting(self):
         source = self.make_source("existing.jpg")
         new_source = self.make_source("new.jpg")
@@ -611,6 +838,76 @@ class ImageLabRegressions(unittest.TestCase):
         self.assertEqual(window.current_index, 2)
         self.assertFalse(hasattr(window, "_auto_process_after_preview"))
         load.assert_called_once_with()
+
+    def test_project_navigation_offers_save_and_stays_when_save_is_cancelled_or_fails(self):
+        first = self.make_source("first.tif")
+        self.make_source("second.png")
+        identity = "cleanup-shiefuping-v2"
+        bindings = {"cleanup": {"algorithm": identity, "template": "测试",
+                                "params": algorithm_parameters("cleanup", identity)},
+                    "characters": {"algorithm": "characters-shiefuping-v1", "template": "测试", "params": {}}}
+        project = LibraryProject.create(self.root / "字库", "翻页保存", self.source_root, False,
+            {"format": "png", "width": 600, "height": 600, "dpi": 300}, bindings, lambda *_: None)
+        source, next_source = project.originals
+        window = desktop.MainWindow()
+        self.addCleanup(window.close)
+        window.library = project
+        window.files = project.originals
+        window.output_root = project.initialized
+        window.current_index, window.source = 0, source
+        window._refresh_cleanup_project_files()
+        window._update_page_controls()
+        result_path = project.result_path(source)
+        with Image.open(first) as image:
+            project.save_initialized(source, image, (300, 300),
+                                     project.cleanup_provenance(project.cleanup_parameters(source), source), manual=False)
+        window.result = {"output_dir": str(result_path.parent), "enhanced": result_path.name}
+        with Image.open(result_path) as image:
+            window._edited_image = image.copy()
+        self.addCleanup(window._edited_image.close)
+        window._edited_image.putpixel((100, 100), (0, 0, 0, 0))
+        window._edited_dirty = True
+
+        actual_exec = desktop.QMessageBox.exec
+        choices = iter(("取消", "保存", "取消", "保存", "覆盖", "保存", "覆盖", "丢弃"))
+        labels = []
+
+        def click_dialog(dialog):
+            buttons = {button.text(): button for button in dialog.buttons()}
+            labels.append(set(buttons))
+            button = buttons[next(choices)]
+            QTimer.singleShot(0, button.click)
+            return actual_exec(dialog)
+
+        with patch.object(desktop.QMessageBox, "exec", click_dialog), \
+                patch.object(window, "load_current_file") as load, \
+                patch.object(desktop, "show_message") as warning:
+            window.next_button.click()
+            window.next_button.click()
+            with patch.object(project, "save_initialized", side_effect=OSError("模拟保存失败")):
+                window.next_button.click()
+            warning.assert_called_once()
+            self.assertEqual(window.current_index, 0)
+            self.assertTrue(window._edited_dirty)
+            load.assert_not_called()
+
+            window.next_button.click()
+            load.assert_called_once_with()
+            self.assertEqual(window.current_index, 1)
+            self.assertFalse(window._edited_dirty)
+            self.assertTrue(project.cleanup_record(source)["reviewed"])
+
+            window.source = next_source
+            window._edited_dirty = True
+            load.reset_mock()
+            window.previous_button.click()
+            load.assert_called_once_with()
+            self.assertEqual(window.current_index, 0)
+            self.assertFalse(project.result_path(next_source).exists())
+
+        self.assertEqual(labels[0], {"保存", "丢弃", "取消"})
+        with Image.open(result_path) as saved:
+            self.assertEqual(saved.getpixel((100, 100))[3], 0)
 
 
 if __name__ == "__main__":

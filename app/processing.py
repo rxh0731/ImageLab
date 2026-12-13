@@ -399,8 +399,11 @@ def _refine_faint_stroke_edges(
             core_gray = gray[core]
             ink_median = _percentile(core_gray, 50)
             ink_gray95 = _percentile(core_gray, 95)
-            pale_stroke = ink_median >= 48 and _percentile(core_gray, 75) >= 70
             dark_texture = ink_gray95 - ink_median >= 35
+            if ink_median < 48 and not dark_texture:
+                continue
+            ink_level = _percentile(core_gray, 75)
+            pale_stroke = ink_median >= 48 and ink_level >= 70
             if not pale_stroke and not dark_texture:
                 continue
             outer = cv2.dilate(mask, paper_kernel) > 0
@@ -412,7 +415,6 @@ def _refine_faint_stroke_edges(
             paper_gray = gray[paper]
             ink_rgb = rgb[core]
             # 跳过无法可靠区分墨迹和深色背景的分块，避免用放宽的全局阈值追踪错误边缘。
-            ink_level = _percentile(core_gray, 75)
             paper_level = _percentile(paper_gray, 60)
             if paper_level - ink_level < 45:
                 continue
@@ -478,12 +480,13 @@ def _refine_faint_stroke_edges(
                               | notches[ys, xs])
             # 用多种局部纸色检查潜在浅边，要求候选比相邻纸面聚类都更深。
             # 按分位数分组可防止亮白纸面主导估计。
-            for low, high in ((0, 25), (25, 60), (60, 100)):
-                lower, upper = np.percentile(paper_gray, [low, high])
+            limits = np.percentile(paper_gray, [0, 25, 60, 100])
+            edge_colors = edge_rgb.astype(np.int16)
+            for lower, upper in zip(limits, limits[1:]):
                 samples = paper_rgb[(paper_gray >= lower) & (paper_gray <= upper)]
                 if samples.size:
                     tone = np.median(samples, axis=0).astype(np.int16)
-                    difference = edge_rgb.astype(np.int16) - tone
+                    difference = edge_colors - tone
                     paper_distance = np.sum(difference.astype(np.float32) ** 2, axis=1)
                     keep_edge &= paper_distance >= 28 ** 2
             eligible[ys, xs] = keep_edge
@@ -536,6 +539,9 @@ def process_image(
     preview_alpha: bool = False,
     *,
     mask_filter=None,
+    image_filter=None,
+    result_sink=None,
+    preview_composite_first: bool = False,
 ) -> dict:
     def progress(value: int, message: str) -> None:
         if progress_callback:
@@ -694,24 +700,32 @@ def process_image(
     )
     if output_size != original_size:
         transparent = transparent.resize(output_size, Image.Resampling.LANCZOS)
+    del (original_rgb, original, source_rgb_arr, source_gray_arr, source_cv_gray_arr, source_rgba,
+         normalized, norm_arr, bg_arr, bg_safe, corrected_arr, enhanced_arr, mask_arr, ink_mask, display_mask)
+    if image_filter:
+        image_filter(transparent)
     progress(90, "保存处理结果")
-    export_image(transparent, layered_path, output_format, white_background, (output_dpi_x, output_dpi_y),
-                 overwrite=overwrite_output,
-                 progress_callback=lambda value, message: progress(90 + int(value * .05), message))
+    if result_sink:
+        result_sink(transparent, (round(output_dpi_x, 4), round(output_dpi_y, 4)))
+    else:
+        export_image(transparent, layered_path, output_format, white_background, (output_dpi_x, output_dpi_y),
+                     overwrite=overwrite_output,
+                     progress_callback=lambda value, message: progress(90 + int(value * .05), message))
     if generate_preview:
         progress(96, "生成预览")
         preview_root = preview_dir or (output_dir.parent / ".imagelab_previews" / output_dir.name)
         preview_root.mkdir(parents=True, exist_ok=True)
         (preview_root / f"{stem}_text-mask.png").unlink(missing_ok=True)
         preview_path = preview_root / f"{stem}_preview.png"
-        with transparent.copy() as preview:
-            preview.thumbnail((6000, 6000), Image.Resampling.LANCZOS)
-            if preview_alpha:
+        if preview_composite_first and not preview_alpha:
+            with Image.new("RGB", transparent.size, "white") as preview:
+                with transparent.getchannel("A") as mask:
+                    preview.paste(transparent, mask=mask)
+                preview.thumbnail((6000, 6000), Image.Resampling.LANCZOS)
                 preview.save(preview_path, format="PNG", compress_level=3)
-            else:
-                with Image.new("RGB", preview.size, "white") as display:
-                    display.paste(preview, mask=preview.getchannel("A"))
-                    display.save(preview_path, format="PNG", compress_level=3)
+        else:
+            _save_preview(transparent, preview_path, preview_alpha)
+    transparent.close()
     progress(100, "处理完成")
     return {
         "enhanced": layered_path.name,
@@ -735,3 +749,15 @@ def process_image(
         "used_output_dpi": use_output_dpi,
         "confidence": round(min(99.0, 86.0 + (9.0 if keep_faint else 0.0)), 1),
     }
+
+
+def _save_preview(transparent, preview_path, preview_alpha):
+    with transparent.copy() as preview:
+        preview.thumbnail((6000, 6000), Image.Resampling.LANCZOS)
+        if preview_alpha:
+            preview.save(preview_path, format="PNG", compress_level=3)
+        else:
+            with Image.new("RGB", preview.size, "white") as display:
+                with preview.getchannel("A") as mask:
+                    display.paste(preview, mask=mask)
+                display.save(preview_path, format="PNG", compress_level=3)

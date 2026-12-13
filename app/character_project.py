@@ -19,6 +19,8 @@ from .segmentation import (CharacterRegion, crop_character, effective_character_
                            recognize_regions, safe_label, segment_characters,
                            trim_character_transparency, CHARACTER_CROP_VERSION,
                            SEGMENTATION_VERSION, is_long_page)
+from .timing import write_timing
+from .diagnostics import task_checkpoint
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp", ".psd"}
 DEFAULT_SETTINGS = {"reading_order": "vertical_rl", "format": "png", "white_background": False,
@@ -96,6 +98,7 @@ def needs_resegmentation(record: dict | None, size: tuple[int, int] | list[int])
 
 def segment_page_regions(image, reading_order, implementation=None, segmentation_params=None):
     """从透明度或灰度分析图生成字框，保留输入图像。"""
+    task_checkpoint("准备分字掩膜", 图片尺寸=image.size)
     with image.getchannel("A") as channel:
         mask = np.asarray(channel)
     if np.all(mask == 255):
@@ -104,12 +107,15 @@ def segment_page_regions(image, reading_order, implementation=None, segmentation
     segment = implementation.segment_characters if implementation else segment_characters
     options = {key: segmentation_params[key] for key in SEGMENTATION_ADJUSTMENTS
                if segmentation_params is not None and key in segmentation_params}
-    return segment(mask, reading_order, **options)
+    task_checkpoint("进入分字计算", 实现=getattr(segment, "__module__", ""), 阅读顺序=reading_order, 分字参数=options)
+    regions = segment(mask, reading_order, **options)
+    task_checkpoint("分字计算返回", 字框数=len(regions) if regions is not None else 0)
+    return regions
 
 
 def analyze_page(source: Path, reading_order: str, progress=None, cancelled=lambda: False,
                  implementation=None, ocr_threshold=.50, *, segmentation_params=None,
-                 ocr_model_id=DEFAULT_MODEL) -> tuple[Image.Image, dict]:
+                 ocr_model_id=DEFAULT_MODEL, keep_low_candidates=False) -> tuple[Image.Image, dict]:
     started = time.perf_counter()
 
     def report(value, message):
@@ -122,6 +128,7 @@ def analyze_page(source: Path, reading_order: str, progress=None, cancelled=lamb
     try:
         initial_fingerprint = fingerprint(source)
         report(2, "读取输入图片，不重新去背景")
+        task_checkpoint("读取单字提取输入", 图片=source)
         image = read_text_image(source)
         dpi, missing = source_resolution(source)
         report(12, "分析单字区域")
@@ -129,8 +136,17 @@ def analyze_page(source: Path, reading_order: str, progress=None, cancelled=lamb
         crop_region = implementation.crop_character if implementation else crop_character
         effective_image = implementation.effective_character_image if implementation else effective_character_image
         regions = segment_page_regions(image, reading_order, implementation, segmentation_params)
-        recognize_with_model(image, regions, ocr_threshold, lambda v, m: report(20 + int(v * .65), m),
-                             model_id=ocr_model_id, default_recognize=recognize)
+        task_checkpoint("开始文字识别", 模型=ocr_model_id, 字框数=len(regions))
+        ocr_started = time.perf_counter()
+        if keep_low_candidates:
+            recognize_for_review(image, regions, ocr_threshold,
+                                 lambda v, m: report(20 + int(v * .65), m), ocr_model_id, recognize)
+        else:
+            recognize_with_model(image, regions, ocr_threshold, lambda v, m: report(20 + int(v * .65), m),
+                                 model_id=ocr_model_id, default_recognize=recognize)
+        model_name = model_info(ocr_model_id).name
+        task_checkpoint("文字识别返回", 模型=model_name)
+        write_timing("文字识别", source, time.perf_counter() - ocr_started, algorithm=model_name)
         for region in regions:
             with crop_region(image, region, 0) as crop:
                 effective, uncertain = effective_image(crop)
@@ -143,7 +159,7 @@ def analyze_page(source: Path, reading_order: str, progress=None, cancelled=lamb
                   "size": list(image.size), "dpi": list(dpi), "dpi_missing": missing,
                   "reading_order": reading_order, "segmentation_version":
                       implementation.SEGMENTATION_VERSION if implementation else SEGMENTATION_VERSION,
-                  "ocr_model": model_info(ocr_model_id).name, "ocr_model_id": ocr_model_id,
+                  "ocr_model": model_name, "ocr_model_id": ocr_model_id,
                   "regions": [asdict(r) for r in regions],
                   "exports": {}, "analysis_seconds": round(time.perf_counter() - started, 3)}
         return image, record
@@ -151,6 +167,20 @@ def analyze_page(source: Path, reading_order: str, progress=None, cancelled=lamb
         if image is not None:
             image.close()
         raise
+
+
+def recognize_for_review(image, regions, threshold, report, model_id=DEFAULT_MODEL,
+                         recognize=recognize_regions):
+    """保留低置信候选供人工核对，同时维持原有的确认状态语义。"""
+    for region in regions:
+        region.label, region.status = "未识别", "待校对"
+        region.recognition_score = 0.0
+        region.manually_reviewed = False
+    recognize_with_model(image, regions, 0.0, report, model_id=model_id, default_recognize=recognize)
+    for region in regions:
+        if region.label == "未识别" or region.recognition_score < threshold:
+            region.status = "待校对"
+        region.ocr_pending = False
 
 
 def refresh_record_geometry(image: Image.Image, record: dict) -> dict:
@@ -376,7 +406,8 @@ def sync_exports(image: Image.Image | None, record: dict, root: Path, settings: 
     return output
 
 
-def write_thumbnails(image: Image.Image, record: dict, root: Path, cancelled=lambda: False) -> None:
+def write_thumbnails(image: Image.Image, record: dict, root: Path, cancelled=lambda: False,
+                     *, reuse=False, changed_uids=()) -> None:
     folder = root / ".imagelab-review" / "thumbs" / source_key(Path(record["source"]))
     folder.mkdir(parents=True, exist_ok=True)
     boxes = {}
@@ -387,14 +418,21 @@ def write_thumbnails(image: Image.Image, record: dict, root: Path, cancelled=lam
     for region in regions_from_record(record):
         if cancelled():
             raise CharacterCancelled()
+        box = [region.x, region.y, region.width, region.height]
+        path = folder / f"{region.uid}.png"
+        if (reuse and record.get("thumbnail_version") == CHARACTER_CROP_VERSION
+                and region.uid not in changed_uids and record.get("thumbnail_boxes", {}).get(region.uid) == box
+                and path.is_file()):
+            boxes[region.uid] = box
+            continue
         with crop_region(image, region, 0) as crop:
             trimmed = trim_region(crop, _export_config(record, {})["margin_percent"],
                 review_callback=lambda uncertain, uid=region.uid:
                     details[uid].__setitem__("needs_review", details[uid].get("needs_review", False) or uncertain))
         try:
             trimmed.thumbnail((88, 88), Image.Resampling.LANCZOS)
-            trimmed.save(folder / f"{region.uid}.png")
-            boxes[region.uid] = [region.x, region.y, region.width, region.height]
+            trimmed.save(path)
+            boxes[region.uid] = box
         finally:
             trimmed.close()
     record["thumbnail_boxes"] = boxes

@@ -1,8 +1,22 @@
-"""在输入控件中保留原值，将滚轮导航交给外层容器。"""
+"""处理输入控件与预览画布的滚轮操作。"""
 
-from PySide6.QtCore import QEvent, QPointF
+import ctypes
+import sys
+
+from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtWidgets import QApplication, QAbstractScrollArea, QComboBox, QDoubleSpinBox, QSpinBox
+
+
+def alt_wheel_is_active(event: QWheelEvent) -> bool:
+    """判断滚轮触发时是否按住 Alt。"""
+    if sys.platform == "win32":
+        # Windows 滚轮消息可能遗漏 Alt，也可能携带过期状态，以当前按键状态为准。
+        try:
+            return bool(ctypes.windll.user32.GetAsyncKeyState(0x12) & 0x8000)
+        except (AttributeError, OSError):
+            pass
+    return bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
 
 
 def _scroll_container(widget, event):

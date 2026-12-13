@@ -1,5 +1,6 @@
 
 from copy import deepcopy
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -7,11 +8,11 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from app.character_project import sync_exports
-from app.exporting import read_dpi
+from app.character_project import fingerprint, load_record, save_record, sync_exports, thumbnail_path
+from app.exporting import export_image, read_dpi
 from app.library_project import (ALGORITHMS, LEGACY_ALGORITHM_ALIASES, LibraryProject,
-                                 algorithm_info, bound_algorithm, digest_file)
-from app.library_render import TRANSFORM, export_library, render_glyph
+                                 algorithm_info, bound_algorithm, digest_file, write_json)
+from app.library_render import ExportNaming, TRANSFORM, export_library, plan_library_export, render_glyph
 
 
 class LibraryProjectTests(unittest.TestCase):
@@ -30,22 +31,23 @@ class LibraryProjectTests(unittest.TestCase):
                            "params": {"margin_percent": 10, "ocr_threshold": .70}},
         }
 
-    def write_source(self, relative):
+    def write_source(self, relative, fill=(38, 42, 47)):
         path = self.source / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         with Image.new("RGB", (140, 140), "white") as image:
-            image.paste((38, 42, 47), (40, 35, 100, 105))
+            image.paste(fill, (40, 35, 100, 105))
             image.save(path, dpi=(300, 300))
         return path
 
     def test_named_algorithm_catalog_and_legacy_names(self):
         self.assertEqual(
             [title for title, _ in ALGORITHMS["cleanup"].values()],
-            ["抠图算法-谢福平手书", "抠图算法-泰山金刚经", "抠图算法-谢福平手书（旧版）"],
+            ["抠图算法-谢福平手书", "抠图算法-泰山金刚经", "抠图算法-谢福平手书（旧版）",
+             "抠图算法-摩诃般若"],
         )
         self.assertEqual(
             [title for title, _ in ALGORITHMS["characters"].values()],
-            ["分字算法-谢福平手书", "分字算法-泰山金刚经"],
+            ["分字算法-谢福平手书", "分字算法-泰山金刚经", "分字算法-摩诃般若"],
         )
         self.assertEqual(
             algorithm_info("cleanup", "imagelab-cleanup-v1")[0],
@@ -65,7 +67,7 @@ class LibraryProjectTests(unittest.TestCase):
 
     def test_import_preserves_bytes_and_uses_unique_stems_across_extensions(self):
         sources = (self.write_source("foo.bar.png"), self.write_source("foo/bar.tif"),
-                   self.write_source("foo/卷一/原图.png"))
+                   self.write_source("foo/卷一/原图.png", (32, 32, 32)))
         project = self.create()
         self.assertEqual(len(project.originals), 3)
         self.assertEqual(len({path.stem.casefold() for path in project.originals}), 3)
@@ -77,12 +79,16 @@ class LibraryProjectTests(unittest.TestCase):
         first = self.write_source("卷一/一.png")
         project = self.create()
         before = digest_file(project.originals[0])
-        added_source = self.write_source("卷二/一.png")
+        added_source = self.write_source("卷二/一.png", (35, 35, 35))
         count = project.add_images(self.source / "卷二", False, lambda *_: None)
         self.assertEqual(count, 1)
         self.assertEqual(digest_file(project.originals[0]), before)
         self.assertEqual({path.name for path in project.originals}, {"卷一.一.png", "一.png"})
         self.assertEqual(digest_file(project.originals[1]), digest_file(added_source))
+        duplicate = self.write_source("卷二/副本.png", (35, 35, 35))
+        scan = project.scan_images(duplicate.parent, False, lambda *_: None)
+        self.assertEqual(len(scan.duplicates), 2)
+        self.assertEqual(project.add_images(duplicate.parent, False, lambda *_: None, scan), 0)
 
     def test_project_uses_frozen_algorithm_and_copied_parameters(self):
         self.write_source("原图.png")
@@ -110,18 +116,28 @@ class LibraryProjectTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "实现"):
                         bound_algorithm(stage, binding)
 
-    def test_jpeg_initialization_keeps_alpha_and_exports_both_paths_at_project_size(self):
+    def test_jpeg_initialization_saves_transparent_png_and_exports_glyphs_at_project_size(self):
         source = self.write_source("卷一/一.jpg")
         project = self.create()
         original = project.originals[0]
         provenance = project.cleanup_provenance(project.cleanup_parameters())
-        with Image.new("RGBA", (140, 140)) as alpha_master:
+        with Image.new("RGBA", (140, 140), (205, 180, 90, 0)) as alpha_master:
             alpha_master.paste((38, 42, 47, 255), (40, 35, 100, 105))
+            alpha_master.putpixel((39, 35), (120, 85, 40, 96))
             initialized = project.save_initialized(original, alpha_master, (300, 300), provenance, True)
-        self.assertEqual(initialized.name, "卷一.一.jpg")
+            self.assertEqual(alpha_master.getpixel((0, 0)), (205, 180, 90, 0))
+        self.assertEqual(initialized.name, "卷一.一.png")
         self.assertEqual(digest_file(original), digest_file(source))
-        page = project.cleanup_inputs()[0]
-        self.assertEqual(page.suffix, ".tif")
+        page, = project.cleanup_inputs()
+        self.assertEqual(page, initialized)
+        self.assertEqual(list(project.initialized.iterdir()), [initialized])
+        with Image.open(page) as image:
+            self.assertEqual(image.mode, "RGBA")
+            self.assertEqual(image.size, (140, 140))
+            self.assertEqual(image.getpixel((0, 0)), (0, 0, 0, 0))
+            self.assertEqual(image.getpixel((39, 35)), (120, 85, 40, 96))
+            self.assertEqual(image.getpixel((80, 60)), (38, 42, 47, 255))
+            self.assertAlmostEqual(image.info["dpi"][0], 300, delta=.0127)
         self.assertTrue(project.cleanup_record(original)["manual"])
         from app.baseline_v1 import segmentation
         with patch.object(segmentation, "recognize_regions") as recognize:
@@ -134,7 +150,7 @@ class LibraryProjectTests(unittest.TestCase):
         self.assertEqual(len(paths), 1)
         glyph, = project.glyphs()
         self.assertEqual(glyph.page, initialized.name)
-        destination = project.directory / "导出"
+        destination = project.exported
         export_library(project, [glyph], destination, False, "stop", lambda *_: None)
         transform = {**TRANSFORM, "rotation": 8}
         with render_glyph(glyph.path, (180, 220), (160, 200), transform) as image:
@@ -146,6 +162,111 @@ class LibraryProjectTests(unittest.TestCase):
             self.assertEqual(image.tobytes(), saved.tobytes())
         # PNG 以整数像素每米保存分辨率，最小单位相当于 0.0254 DPI。
         self.assertAlmostEqual(read_dpi(exported)[0], 450, delta=.0127)
+
+    def test_glyph_label_correction_reopens_and_changes_export_names(self):
+        self.write_source("卷一.jpg")
+        project = self.create()
+        original, = project.originals
+        with Image.new("RGBA", (140, 140), (0, 0, 0, 255)) as image:
+            page = project.save_initialized(original, image, (300, 300),
+                                            project.cleanup_provenance(project.cleanup_parameters()), True)
+            path = project.characters / page.stem / "元-卷一-001.png"
+            path.parent.mkdir()
+            image.save(path)
+        source_fingerprint = fingerprint(path)
+        record = {
+            "source": str(page), "version": 1, "fingerprint": fingerprint(page),
+            "regions": [{"uid": "item-1", "label": "元", "status": "待校对"}],
+            "exports": {"item-1": {"name": path.name, "file_fingerprint": source_fingerprint}},
+        }
+        save_record(project.characters, record)
+        glyph, = project.glyphs()
+        decision = {"status": "confirmed", "keep_uid": glyph.uid, "excluded_uids": ["item-2"]}
+        decisions_path = project.metadata / "重复字形检查.json"
+        write_json(decisions_path, {"groups": {"test": decision}})
+        self.assertEqual(project.duplicate_excluded_uids(), {"item-2"})
+        with self.assertRaisesRegex(ValueError, "一个汉字"):
+            project.save_glyph_label(glyph, "无法")
+        project.save_glyph_label(glyph, "无")
+
+        reopened = LibraryProject(project.directory)
+        corrected, = reopened.glyphs()
+        self.assertEqual((corrected.uid, corrected.label, corrected.original_label), (glyph.uid, "无", "元"))
+        self.assertEqual(fingerprint(path), source_fingerprint)
+        self.assertEqual(load_record(project.characters, page), record)
+        self.assertEqual(reopened.duplicate_excluded_uids(), set())
+        decision["label_revisions"] = {glyph.uid: reopened.glyph_label_corrections()[glyph.uid]["revision"]}
+        write_json(decisions_path, {"groups": {"test": decision}})
+        self.assertEqual(reopened.duplicate_excluded_uids(), {"item-2"})
+        _, entries, _ = plan_library_export(reopened, [corrected], reopened.exported, "extracted",
+                                           "character", ExportNaming(("character", "sequence")))
+        self.assertEqual(entries[0].relative, Path("无/无-001.png"))
+        _, entries, _ = plan_library_export(reopened, [corrected], reopened.exported, "extracted",
+                                           "character", ExportNaming())
+        self.assertEqual(entries[0].relative, Path("无") / path.name)
+
+        reopened.save_glyph_label(corrected, corrected.original_label)
+        restored, = reopened.glyphs()
+        self.assertEqual((restored.label, restored.original_label), ("元", None))
+        self.assertEqual(reopened.duplicate_excluded_uids(), set())
+
+    def test_opening_legacy_project_upgrades_work_directories_and_reviews(self):
+        self.write_source("一.jpg")
+        project = self.create()
+        work = {"原图": project.original, "初始化图": project.initialized, "单字": project.characters,
+                "统一字形": project.coordinated, "导出": project.exported}
+        self.assertEqual([path.name for path in work.values()],
+                         ["1-原图", "2-初始化图", "3-单字", "4-统一字形", "5-导出"])
+        for old, numbered in work.items():
+            numbered.rename(project.directory / old)
+        legacy_source = project.directory / "初始化图" / ".透明母版" / "一.tif"
+        with Image.new("RGBA", (140, 140), (17, 35, 41, 255)) as image:
+            export_image(image, legacy_source, "tif")
+        old_characters = project.directory / "单字"
+        record = {"version": 1, "source": str(legacy_source), "fingerprint": fingerprint(legacy_source),
+                  "regions": [{"uid": "a1", "label": "一", "status": "已确认"}]}
+        save_record(old_characters, record)
+        thumb = thumbnail_path(old_characters, legacy_source, "a1")
+        thumb.parent.mkdir(parents=True)
+        thumb.write_bytes(b"thumbnail")
+        legacy_export = project.directory / "导出"
+        write_json(project.metadata / "最近导出.json", {"folder": str(legacy_export)})
+        (legacy_export / "保留.png").write_bytes(b"export")
+
+        reopened = LibraryProject(project.directory)
+        self.assertTrue(reopened.originals[0].is_file())
+        source = reopened.initialized / ".透明母版" / "一.tif"
+        self.assertEqual(load_record(reopened.characters, source), {**record, "source": str(source)})
+        self.assertEqual(thumbnail_path(reopened.characters, source, "a1").read_bytes(), b"thumbnail")
+        recent = json.loads((reopened.metadata / "最近导出.json").read_text(encoding="utf-8"))
+        self.assertEqual(recent["folder"], str(reopened.exported))
+        self.assertEqual((reopened.exported / "保留.png").read_bytes(), b"export")
+        self.assertTrue(all(not (project.directory / old).exists() for old in work))
+        self.assertEqual(LibraryProject(project.directory).original, reopened.original)
+
+    def test_legacy_jpeg_and_master_remain_readable_until_png_is_saved(self):
+        self.write_source("一.jpg")
+        project = self.create()
+        original, = project.originals
+        legacy = project.initialized / original.name
+        master = project.initialized / ".透明母版" / "一.tif"
+        record_path = project.metadata / "初始化记录" / "一.jpg.json"
+        provenance = project.cleanup_provenance(project.cleanup_parameters())
+        with Image.new("RGBA", (140, 140), (17, 35, 41, 255)) as image:
+            export_image(image, legacy, "jpg")
+            export_image(image, master, "tif")
+            write_json(record_path, {**provenance, "manual": True, "source": fingerprint(original),
+                                     "result": fingerprint(legacy), "master": fingerprint(master)})
+            save_record(project.characters, {"source": str(master), "regions": []})
+            self.assertEqual(project.cleanup_inputs(), [master])
+            self.assertEqual(project.cleanup_state(original), "待审核")
+            with self.assertRaises(FileExistsError):
+                project.save_initialized(original, image, (300, 300), provenance, False, overwrite=False)
+            png = project.save_initialized(original, image, (300, 300), provenance, True)
+        self.assertEqual(project.cleanup_inputs(), [png])
+        self.assertEqual(project.old_review_record(png)["source"], str(master))
+        self.assertTrue(legacy.is_file())
+        self.assertTrue(master.is_file())
 
     def test_character_ink_threshold_changes_project_segmentation(self):
         source = self.source / "小字.png"

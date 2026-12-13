@@ -2,20 +2,25 @@
 """字库制作流程的桌面页面。"""
 from __future__ import annotations
 
+from collections import OrderedDict
 from pathlib import Path
+from threading import Lock
+import warnings
 
 from PIL import Image
-from PySide6.QtCore import QFile, Qt, Signal, QPoint, QRect, QSize, QTimer
+from PySide6.QtCore import QFile, Qt, Signal, QPoint, QRect, QSignalBlocker, QSize, QTimer
 from PySide6.QtGui import QImage, QPainter, QColor, QPen
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDialog, QFormLayout, QFrame,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QProgressBar,
-    QPushButton, QScrollArea, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget, QGridLayout)
+    QPushButton, QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget, QGridLayout)
 
+from .character_project import CharacterCancelled
 from .character_workspace import CharacterTask
 from .library_project import (ALGORITHMS, FORMATS, LEGACY_ALGORITHM_ALIASES, LibraryProject,
-                              algorithm_info, algorithm_parameters, validate_name, validate_spec, write_json)
+                              algorithm_info, algorithm_parameters, scan_images, validate_name, validate_spec, write_json)
 from .library_render import TRANSFORM, export_library, render_glyph
+from .layout_widgets import TaskProgressLine
 from .widgets import NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox
 
 
@@ -49,12 +54,15 @@ def button(text, callback, primary=False):
 
 
 class CreateLibraryDialog(QDialog):
-    def __init__(self, parent, project=None, unavailable_names=()):
+    def __init__(self, parent, project=None, unavailable_names=(), embedded=False):
         super().__init__(parent)
+        if embedded:
+            self.setWindowFlags(Qt.WindowType.Widget)
         self.project = project
         self.unavailable_names = {name.casefold() for name in unavailable_names}
         self.setWindowTitle(f"修改字库 · {project.name}" if project else "新建字库项目")
-        self.setMinimumWidth(550)
+        if not embedded:
+            self.setMinimumWidth(550)
         root = QVBoxLayout(self)
         root.addWidget(heading("字库规格"))
         form = QFormLayout()
@@ -88,7 +96,20 @@ class CreateLibraryDialog(QDialog):
         self.dpi.valueChanged.connect(lambda: [self.convert(i, self.authority[i]) for i in range(2)])
         form.addRow(self.white)
         root.addLayout(form)
-        if project is None:
+        if project is None or embedded:
+            root.addSpacing(6)
+            root.addWidget(heading("算法选择"))
+        algorithm_form = QFormLayout()
+        self.algorithms = {}
+        for stage, label in (("cleanup", "抠图算法"), ("characters", "分字算法"), ("ocr", "文字识别算法")):
+            combo = NoWheelComboBox()
+            for identity, (name, _) in ALGORITHMS[stage].items():
+                combo.addItem(name, identity)
+            self.algorithms[stage] = combo
+            algorithm_form.addRow(label, combo)
+        root.addLayout(algorithm_form)
+        if project is None or embedded:
+            root.addSpacing(6)
             root.addWidget(heading("导入原图"))
             source_row = QHBoxLayout()
             self.source = QLineEdit()
@@ -98,29 +119,30 @@ class CreateLibraryDialog(QDialog):
             root.addLayout(source_row)
             self.recursive = QCheckBox("遍历子目录")
             root.addWidget(self.recursive)
-        algorithm_form = QFormLayout()
-        self.algorithms = {}
-        for stage, label in (("cleanup", "抠图算法"), ("characters", "分字算法")):
-            combo = NoWheelComboBox()
-            for identity, (name, _) in ALGORITHMS[stage].items():
-                combo.addItem(name, identity)
-            self.algorithms[stage] = combo
-            algorithm_form.addRow(label, combo)
-        root.addLayout(algorithm_form)
+            if embedded:
+                self.import_actions = QHBoxLayout()
+                self.import_actions.addStretch()
+                root.addLayout(self.import_actions)
         if project:
             self.load_settings(project)
-            self.use_current_character_params = QCheckBox("采用所选分字算法的当前参数")
-            self.use_current_character_params.setToolTip("从“算法调整”载入已保存的分字参数，用于下次分字。")
-            algorithm_form.addRow(self.use_current_character_params)
+            if embedded:
+                for field in (self.name, self.dpi, *self.pixels, *self.mm):
+                    field.setReadOnly(True)
+                for control in (self.format, self.white, *self.algorithms.values()):
+                    control.setEnabled(False)
+            else:
+                self.use_current_params = QCheckBox("载入所选算法的最新参数")
+                self.use_current_params.setToolTip("使用算法调整中已保存的参数，用于下次处理。")
+                algorithm_form.addRow(self.use_current_params)
         self.error = QLabel()
         self.error.setWordWrap(True)
         root.addWidget(self.error)
-        actions = QHBoxLayout()
-        actions.addStretch()
-        actions.addWidget(button("取消", self.reject))
-        actions.addWidget(button("保存修改" if project else "创建并导入", self.validate, True))
-        root.addLayout(actions)
-
+        if not embedded:
+            actions = QHBoxLayout()
+            actions.addStretch()
+            actions.addWidget(button("取消", self.reject))
+            actions.addWidget(button("保存修改" if project else "创建并导入", self.validate, True))
+            root.addLayout(actions)
     def load_settings(self, project):
         self.name.setText(project.name)
         spec = project.spec
@@ -157,25 +179,27 @@ class CreateLibraryDialog(QDialog):
         if path:
             self.source.setText(path)
 
+    def checked_name(self):
+        name = validate_name(self.name.text())
+        if name.casefold() in self.unavailable_names:
+            raise ValueError("已有同名字库，请使用其他名称。")
+        validate_spec(self.specification())
+        return name
+
     def validate(self):
         try:
-            name = validate_name(self.name.text())
-            if name.casefold() in self.unavailable_names:
-                raise ValueError("已有同名字库，请使用其他名称。")
+            name = self.checked_name()
             if self.project is None and not self.source.text():
                 raise ValueError("请选择原图目录。")
             if self.project:
-                bindings = {
-                    stage: {**self.project.data["bindings"][stage], "algorithm": identity}
-                    for stage, identity in self.selected_algorithms().items()
-                }
-                if self.use_current_character_params.isChecked():
-                    characters = bindings["characters"]
-                    defaults = algorithm_parameters("characters", characters["algorithm"])
-                    characters["params"] = {**characters["params"], **defaults}
+                bindings = {}
+                for stage, identity in self.selected_algorithms().items():
+                    old = self.project.data["bindings"][stage]
+                    params = old["params"]
+                    if self.use_current_params.isChecked() or identity != old["algorithm"]:
+                        params = algorithm_parameters(stage, identity)
+                    bindings[stage] = {"algorithm": identity, "template": old["template"], "params": params}
                 self.project.update_settings(name, self.specification(), bindings)
-            else:
-                validate_spec(self.specification())
         except (OSError, ValueError) as exc:
             self.error.setText(str(exc))
             return
@@ -195,63 +219,425 @@ class CreateLibraryDialog(QDialog):
                 self.specification(), self.selected_algorithms())
 
 
-class AddImagesDialog(QDialog):
-    def __init__(self, parent, project):
-        super().__init__(parent)
-        self.setWindowTitle(f"字库添加 · {project.name}")
+class LibraryImportTask(CharacterTask):
+    """让取消请求与正式写入字库互斥。"""
+
+    commit_started = Signal()
+
+    def __init__(self, job, parent):
+        super().__init__(job, parent)
+        self._state_lock = Lock()
+        self._committing = False
+        self.cancel_requested = False
+
+    def request_cancel(self):
+        with self._state_lock:
+            if self._committing:
+                return False
+            self.cancel_requested = True
+        return True
+
+    def check_cancelled(self):
+        with self._state_lock:
+            if self.cancel_requested:
+                raise CharacterCancelled()
+
+    def report(self, value, message):
+        self.check_cancelled()
+        super().report(value, message)
+
+    def begin_commit(self):
+        with self._state_lock:
+            if self.cancel_requested:
+                raise CharacterCancelled()
+            self._committing = True
+        self.commit_started.emit()
+
+
+class LibraryImportPage(QWidget):
+    title_changed = Signal(str)
+
+    def __init__(self, home):
+        from .desktop import ImageView, PreviewFilenameLabel, build_preview_panel, fit_view_icon
+
+        super().__init__(home)
+        self.home = home
+        self.project = None
+        self.form = None
+        self.scan = None
+        self.page_title = "新建字库"
+        self.preview_token = 0
+        self.pending_preview = None
+        self.preview_worker = None
+        self.pending_high_res = []
+        self.high_res_timer = QTimer(self, singleShot=True, interval=120)
+        self.high_res_timer.timeout.connect(self.load_high_res)
         root = QVBoxLayout(self)
-        root.addWidget(heading("向当前字库添加原图"))
-        row = QHBoxLayout()
-        self.source = QLineEdit()
-        self.source.setReadOnly(True)
-        row.addWidget(self.source, 1)
-        row.addWidget(button("浏览", self.browse))
-        root.addLayout(row)
-        self.recursive = QCheckBox("遍历子目录")
-        root.addWidget(self.recursive)
-        self.note = QLabel("新增图片只进入“原图”目录，后续从“原图初始化”阶段处理。")
-        self.note.setWordWrap(True)
-        root.addWidget(self.note)
-        actions = QHBoxLayout()
-        actions.addStretch()
-        actions.addWidget(button("取消", self.reject))
-        actions.addWidget(button("添加原图", self.accept, True))
-        root.addLayout(actions)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(6)
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(4)
+        self.left, self.left_layout = card()
+        self.left.setFixedWidth(420)
+        body.addWidget(self.left)
+        right, self.scan_layout = card()
+        right_layout = self.scan_layout
+        top = self.scan_header = QHBoxLayout()
+        top.addWidget(heading("扫描与查重"))
+        top.addStretch()
+        self.reset_preview_button = button("", self.reset_previews)
+        self.reset_preview_button.setIcon(fit_view_icon())
+        self.reset_preview_button.setIconSize(QSize(22, 22))
+        self.reset_preview_button.setFixedWidth(48)
+        self.reset_preview_button.setToolTip("重置视图 · 适合窗口")
+        self.reset_preview_button.setAccessibleName("重置视图")
+        self.reset_preview_button.setEnabled(False)
+        top.addWidget(self.reset_preview_button)
+        self.scan_button = button("扫描原图", self.start_scan, True)
+        right_layout.addLayout(top)
+        self.filter = NoWheelComboBox()
+        self.filter.addItems(["全部图片", "仅看重复", "仅看读取失败"])
+        self.filter.currentIndexChanged.connect(self.show_scan)
+        top.addWidget(self.filter)
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["候选图片", "匹配图片或原因", "导入状态"])
+        self.table.setWordWrap(False)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.verticalHeader().hide()
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.table.currentCellChanged.connect(self.preview_row)
+        right_layout.addWidget(self.table, 2)
+        previews = QHBoxLayout()
+        self.views = []
+        self.preview_filenames = []
+        for name, empty in (("候选图片", "未选择候选图片"), ("匹配图片", "暂无匹配图片")):
+            view = ImageView(name, empty_message=empty)
+            view.orient_preview = True
+            view.show_navigation_hint = False
+            view.setToolTip("Alt+滚轮缩放，空格+左键拖动平移")
+            view.setMinimumHeight(140)
+            filename = PreviewFilenameLabel()
+            self.views.append(view)
+            self.preview_filenames.append(filename)
+            previews.addWidget(build_preview_panel(view, filename), 1)
+        for view, peer in zip(self.views, reversed(self.views)):
+            view.view_changed.connect(peer.set_view_state)
+            view.zoomed_in.connect(self.queue_high_res)
+            view.high_res_finished.connect(self.load_high_res)
+        right_layout.addLayout(previews, 3)
+        body.addWidget(right, 1)
+        root.addLayout(body, 1)
+        self.cancel_button = button("取消扫描", self.cancel_task)
+        self.cancel_button.hide()
+        footer = TaskProgressLine("", self.cancel_button)
+        self.note, self.progress = footer.message, footer.bar
+        self.action = button("创建并导入", self.start_import, True)
+        root.addWidget(footer)
 
-    def browse(self):
-        from .desktop import choose_directory
-        path = choose_directory(self, "选择需要添加的原图目录")
-        if path:
-            self.source.setText(path)
+    def open(self, project=None):
+        self.project = project
+        title = "字库添加" if project else "新建字库"
+        if self.form:
+            self.left_layout.removeWidget(self.form)
+            self.form.deleteLater()
+        self.form = CreateLibraryDialog(self.left, project=project,
+                                        unavailable_names=[p.name for p in self.home.projects],
+                                        embedded=True)
+        self.left_layout.addWidget(self.form, 1)
+        self.form.import_actions.insertWidget(0, self.scan_button)
+        self.form.import_actions.addWidget(self.action)
+        self.form.source.textChanged.connect(self.invalidate)
+        self.form.recursive.toggled.connect(self.invalidate)
+        self.filter.setCurrentIndex(0)
+        self.invalidate()
+        if self.page_title != title:
+            self.page_title = title
+            self.title_changed.emit(title)
 
-    def selection(self):
-        return Path(self.source.text()), self.recursive.isChecked()
+    def invalidate(self):
+        self.scan = None
+        self.note.setText("选择原图目录后，点击「扫描原图」。")
+        self.show_scan()
+
+    def show_scan(self):
+        self.clear_previews()
+        self.table.setRowCount(0)
+        if self.scan:
+            mode = self.filter.currentIndex()
+            rows = []
+            if mode == 0:
+                rows.extend((path, None, "", "可导入") for path, _ in self.scan.available)
+            if mode != 2:
+                rows.extend((path, match, str(match), "重复 · 跳过") for path, match in self.scan.duplicates)
+            if mode != 1:
+                rows.extend((path, None, reason, "读取失败") for path, reason in self.scan.failed)
+            for row, (path, match, description, status) in enumerate(rows):
+                self.table.insertRow(row)
+                for col, caption in enumerate((path.relative_to(self.scan.source).as_posix(), description, status)):
+                    item = QTableWidgetItem(caption)
+                    item.setToolTip(caption)
+                    self.table.setItem(row, col, item)
+                self.table.item(row, 0).setData(Qt.ItemDataRole.UserRole, (path, match))
+            if rows:
+                self.table.selectRow(0)
+        count = len(self.scan.available) if self.scan else 0
+        self.scan_button.setEnabled(bool(self.form and self.form.source.text()) and not self.home.task)
+        self.action.setEnabled(bool(count) and not self.home.task)
+        action = "添加原图" if self.project else "创建并导入"
+        self.action.setText(f"{action} {count} 张" if count else action)
+
+    def preview_row(self, row, _column, previous_row, _previous_column):
+        if row == previous_row:
+            return
+        item = self.table.item(row, 0)
+        self.clear_previews()
+        paths = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+        if not paths:
+            return
+        for view, filename, path in zip(self.views, self.preview_filenames, paths):
+            if path is not None:
+                filename.set_filename(path.name)
+                view.set_loading(True)
+        self.pending_preview = (self.preview_token, paths)
+        if self.preview_worker is None:
+            self.load_preview()
+
+    def clear_previews(self):
+        self.preview_token += 1
+        self.pending_preview = None
+        self.high_res_timer.stop()
+        self.pending_high_res.clear()
+        self.reset_preview_button.setEnabled(False)
+        for view, filename in zip(self.views, self.preview_filenames):
+            with QSignalBlocker(view):
+                view.set_loading(False)
+                view.clear_image()
+                view.empty_message = "暂无匹配图片" if view is self.views[1] else "未选择候选图片"
+            filename.set_filename("")
+
+    def load_preview(self):
+        from .desktop import _decode_preview, _open_preview_image, _read_dpi
+
+        token, paths = self.pending_preview
+        self.pending_preview = None
+
+        def run(task):
+            previews = []
+            for path in paths:
+                if path is None:
+                    previews.append(None)
+                    continue
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+                        with _open_preview_image(path, False) as opened:
+                            image = _decode_preview(opened, 1600, False, orient=True)
+                            orientation = opened.getexif().get(274, 1)
+                            size = opened.size[::-1] if orientation in (5, 6, 7, 8) else opened.size
+                    previews.append((image, size, _read_dpi(path)))
+                except (OSError, ValueError, Image.DecompressionBombError, SyntaxError):
+                    previews.append(None)
+            return token, paths, previews
+
+        worker = self.preview_worker = CharacterTask(run, self)
+        worker.completed.connect(self.show_preview)
+        worker.failed.connect(lambda _: self.show_preview((token, paths, (None, None))))
+        worker.finished.connect(self.preview_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def show_preview(self, result):
+        token, paths, previews = result
+        if token != self.preview_token:
+            return
+        for view, path, preview in zip(self.views, paths, previews):
+            view.set_loading(False)
+            if preview is not None:
+                image, size, dpi = preview
+                with QSignalBlocker(view):
+                    view.set_preview_image(image, path)
+                    view.set_coordinate_size(*size, dpi)
+            elif path is not None:
+                view.empty_message = "无法预览图片"
+        self.reset_previews()
+
+    def preview_finished(self):
+        self.preview_worker = None
+        if self.pending_preview is not None:
+            self.load_preview()
+
+    def reset_previews(self):
+        loaded = [view for view in self.views if not view.pixmap.isNull()]
+        self.reset_preview_button.setEnabled(bool(loaded))
+        if loaded:
+            scale = min(view.fit_scale() for view in loaded)
+            for view in self.views:
+                with QSignalBlocker(view):
+                    view.reset_view(scale)
+            self.queue_high_res()
+
+    def queue_high_res(self):
+        self.pending_high_res = list(self.views)
+        self.high_res_timer.start()
+
+    def load_high_res(self):
+        if not self.isVisible() or self.high_res_timer.isActive() or any(view._loaders for view in self.views):
+            return
+        while self.pending_high_res:
+            if self.pending_high_res.pop(0).request_high_res():
+                return
+
+    def hideEvent(self, event):  # noqa: N802
+        for view in self.views:
+            view.set_space_pan_active(False)
+        super().hideEvent(event)
+
+    def shutdown_previews(self):
+        self.clear_previews()
+        workers = [self.preview_worker, *(loader for view in self.views for loader in view._loaders)]
+        for worker in workers:
+            if worker is not None:
+                worker.wait()
+
+    def start_scan(self):
+        path = self.form.source.text()
+        if not path or self.home.task:
+            return
+        source = Path(path)
+        recursive = self.form.recursive.isChecked()
+        self.scan = None
+        self.show_scan()
+        project, libraries = self.project, self.home.libraries
+
+        def run(task):
+            if project:
+                return project.scan_images(source, recursive, task.report, check_cancelled=task.check_cancelled)
+            return scan_images(source, recursive, task.report, exclude=libraries, check_cancelled=task.check_cancelled)
+
+        self.start_task("扫描", run, self.scan_done)
+
+    def scan_done(self, scan):
+        self.scan = scan
+        self.note.setText(f"可导入 {len(scan.available)} 张 · 重复 {len(scan.duplicates)} 张 · "
+                          f"读取失败 {len(scan.failed)} 张")
+        if not scan.available and not scan.duplicates and not scan.failed:
+            self.note.setText("所选目录中没有可识别的图片。")
+
+    def start_import(self):
+        if self.home.task or not self.scan or not self.scan.available:
+            return
+        scan, project = self.scan, self.project
+        recursive = self.form.recursive.isChecked()
+        if project:
+            run = lambda task: (project, project.add_images(scan.source, recursive, task.report, scan,
+                check_cancelled=task.check_cancelled, begin_commit=task.begin_commit))
+        else:
+            try:
+                name = self.form.checked_name()
+            except ValueError as exc:
+                self.note.setText(str(exc))
+                return
+            spec = self.form.specification()
+            bindings = {stage: {"algorithm": identity, "template": "建库默认参数",
+                                "params": algorithm_parameters(stage, identity)}
+                        for stage, identity in self.form.selected_algorithms().items()}
+            def run(task):
+                created = LibraryProject.create(self.home.libraries, name, scan.source, recursive,
+                                                spec, bindings, task.report, scan, begin_commit=task.begin_commit)
+                return created, len(created.originals)
+        self.start_task("导入", run, self.import_done)
+
+    def start_task(self, action, run, completed):
+        task = self.home.task = LibraryImportTask(run, self)
+        self.form.setEnabled(False)
+        self.scan_button.setEnabled(False)
+        self.action.setEnabled(False)
+        self.progress.setValue(0)
+        self.note.setText(f"正在{action}原图…")
+        self.progress.show()
+        self.cancel_button.setText(f"取消{action}")
+        self.cancel_button.setEnabled(True)
+        self.cancel_button.show()
+        task.progress.connect(self.update_progress)
+        task.commit_started.connect(self.show_import_commit)
+        task.completed.connect(lambda result: self.complete_task(action, completed, result))
+        task.failed.connect(lambda error: self.finish_task(self.note.setText, error))
+        task.finished.connect(task.deleteLater)
+        task.start()
+
+    def update_progress(self, value, message):
+        if self.home.task and self.home.task.cancel_requested:
+            return
+        self.progress.setValue(value)
+        self.note.setText(message)
+
+    def cancel_task(self):
+        task = self.home.task
+        if not isinstance(task, LibraryImportTask):
+            return
+        if task.request_cancel():
+            self.cancel_button.setEnabled(False)
+            self.note.setText("正在取消…")
+        else:
+            self.show_import_commit()
+
+    def show_import_commit(self):
+        self.cancel_button.setEnabled(False)
+        self.progress.setValue(99)
+        self.note.setText("正在写入字库…")
+
+    def complete_task(self, action, handler, result):
+        if self.home.task.cancel_requested or (isinstance(result, dict) and result.get("cancelled")):
+            self.finish_task(self.note.setText, f"已取消{action}。")
+        else:
+            self.finish_task(handler, result)
+
+    def finish_task(self, handler, value):
+        self.home.task.wait()
+        self.home.task = None
+        self.form.setEnabled(True)
+        self.progress.hide()
+        self.cancel_button.hide()
+        handler(value)
+        self.show_scan()
+
+    def import_done(self, result):
+        project, count = result
+        self.scan = None
+        self.home.window.show_library_home()
+        for row, item in enumerate(self.home.projects):
+            if item.directory == project.directory:
+                self.home.table.selectRow(row)
+                break
+        self.home.note.setText(f"「{project.name}」已导入 {count} 张原图。")
 
 
 class ProjectHome(QWidget):
-    DIMENSION_COLUMN = 3
-    ORIGINAL_COLUMN = 6
-    INITIALIZED_COLUMN = 7
-    EXTRACTED_COLUMN = 8
-    ACTION_COLUMN = 10
+    ORIGINAL_COLUMN = 4
+    INITIALIZED_COLUMN = 5
+    EXTRACTED_COLUMN = 6
+    ACTION_COLUMN = 8
 
     def __init__(self, window, libraries):
         super().__init__(window)
         self.window = window
         self.libraries = libraries
         self.task = None
+        self.import_page = LibraryImportPage(self)
         root = QVBoxLayout(self)
         root.setSpacing(12)
         header = QHBoxLayout()
         header.addWidget(heading("字库项目"))
         header.addStretch()
-        header.addWidget(button("算法调整", self.adjust_algorithms))
         root.addLayout(header)
-        self.table = QTableWidget(0, 11)
-        self.dimension_unit = "mm"
+        self.table = QTableWidget(0, 9)
         self.table.setHorizontalHeaderLabels([
-            "字库名称", "抠图算法", "分字算法", "单字尺寸（毫米）", "单字格式",
-            "DPI", "原图", "已初始化", "单字提取", "总单字数", "操作",
+            "字库名称", "默认抠图算法", "默认分字算法", "默认文字识别",
+            "原图", "已初始化", "已提取", "总单字数", "操作",
         ])
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -263,42 +649,61 @@ class ProjectHome(QWidget):
         table_header.setSectionResizeMode(self.ACTION_COLUMN, QHeaderView.ResizeMode.Fixed)
         table_header.resizeSection(self.ACTION_COLUMN, 118)
         table_header.setMinimumSectionSize(56)
-        table_header.setSectionsClickable(True)
-        table_header.sectionClicked.connect(self._header_clicked)
-        self.table.horizontalHeaderItem(self.DIMENSION_COLUMN).setToolTip("点击切换毫米和像素")
         self.table.horizontalHeaderItem(self.EXTRACTED_COLUMN).setToolTip("已有有效分字记录的图片张数")
-        self.table.horizontalHeaderItem(9).setToolTip("有效分字记录中的单字总数，包含待校对项")
+        self.table.horizontalHeaderItem(7).setToolTip("有效分字记录中的单字总数，包含待校对项")
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().setDefaultSectionSize(34)
         self.table.itemSelectionChanged.connect(self.update_selected)
         self.table.cellDoubleClicked.connect(self._open_project_row)
         root.addWidget(self.table, 1)
         self.projects = []
-        stages = QHBoxLayout()
+        entry_row = QHBoxLayout()
+        entry_row.setSpacing(10)
         self.stage_buttons = []
+        algorithm_frame, algorithm_layout = card()
+        algorithm_frame.setObjectName("libraryAlgorithmCard")
+        algorithm_layout.addWidget(heading("算法调整"))
+        algorithm_layout.addWidget(QLabel("调整抠图、分字和文字识别算法", objectName="muted", wordWrap=True), 1)
+        algorithm_button = button("算法调整", self.adjust_algorithms, True)
+        algorithm_button.setObjectName("algorithmPrimary")
+        algorithm_layout.addWidget(algorithm_button)
         create_frame, create_layout = card()
         create_frame.setObjectName("libraryCreateCard")
         create_layout.addWidget(heading("新建字库"))
-        create_layout.addWidget(QLabel("创建新的字库项目"))
+        create_layout.addWidget(QLabel("创建新的字库项目", objectName="muted", wordWrap=True), 1)
         self.create_button = button("新建字库", self.create, True)
         create_layout.addWidget(self.create_button)
-        stages.addWidget(create_frame, 1)
-        for index, (title, description) in enumerate((
-                ("字库添加", "向当前字库增加原图批次"), ("原图初始化", "去背景、去杂与人工修正"),
-                ("单字提取", "分字、识别与校对"), ("字形统一", "田字格与几何调整 · 可选"),
-                ("字库导出", "检查并生成成品字图"))):
+        entry_row.addWidget(create_frame, 1)
+
+        workflow_frame = QFrame(objectName="libraryWorkflowGroup")
+        workflow_layout = QVBoxLayout(workflow_frame)
+        workflow_layout.setContentsMargins(12, 10, 12, 12)
+        workflow_layout.setSpacing(8)
+        stages = QHBoxLayout()
+        stages.setSpacing(8)
+        for index, title, description in (
+                (0, "字库添加", "向当前字库增加原图批次"),
+                (1, "原图初始化", "去背景、去杂与人工修正"),
+                (2, "单字提取", "分字、识别与校对"),
+                (None, "重复字形检查", "检查复制后相同或仅有微小差异的字形"),
+                (3, "字形统一", "田字格与几何调整 · 可选"),
+                (4, "字库导出", "检查并生成成品字图")):
             frame, layout = card()
             frame.setMinimumHeight(115)
             layout.addWidget(heading(title))
-            layout.addWidget(QLabel(description))
-            action = button(f"进入{title}", lambda _, stage=index: self.open_stage(stage), index == 0)
+            layout.addWidget(QLabel(description, objectName="muted", wordWrap=True), 1)
+            if index is None:
+                self.duplicate_button = action = button("进入查重", self.open_duplicate)
+            else:
+                action = button(f"进入{title}", lambda _, stage=index: self.open_stage(stage), index == 0)
+                self.stage_buttons.append(action)
+            action.setToolTip(description)
             layout.addWidget(action)
-            self.stage_buttons.append(action)
             stages.addWidget(frame, 1)
-        root.addLayout(stages)
-        self.progress = QProgressBar()
-        self.progress.hide()
-        root.addWidget(self.progress)
+        workflow_layout.addLayout(stages)
+        entry_row.addWidget(workflow_frame, 6)
+        entry_row.addWidget(algorithm_frame, 1)
+        root.addLayout(entry_row)
         self.note = QLabel()
         root.addWidget(self.note)
 
@@ -316,13 +721,11 @@ class ProjectHome(QWidget):
                     if path.resolve() != path:
                         continue
                     project = LibraryProject(path)
-                    spec = project.spec
                     pages = project.cleanup_inputs()
                     extracted_pages, character_count = project.extraction_counts(pages)
                     values = (project.name, self._algorithm_name(project, "cleanup"),
-                              self._algorithm_name(project, "characters"), self._format_dimension(spec),
-                              spec["format"].upper(), spec["dpi"], len(project.originals), len(pages),
-                              extracted_pages, character_count)
+                              self._algorithm_name(project, "characters"), self._algorithm_name(project, "ocr"),
+                              len(project.originals), len(pages), extracted_pages, character_count)
                     self.projects.append(project)
                     row = self.table.rowCount()
                     self.table.insertRow(row)
@@ -334,7 +737,7 @@ class ProjectHome(QWidget):
         if self.projects:
             self.table.selectRow(next((i for i, item in enumerate(self.projects)
                                       if current and current.directory == item.directory), 0))
-        self.note.setText("；".join(errors) if errors else str(self.libraries))
+        self.note.setText("\n".join(errors))
         self.update_selected()
 
     @staticmethod
@@ -344,23 +747,6 @@ class ProjectHome(QWidget):
             return algorithm_info(stage, binding["algorithm"])[0]
         except ValueError:
             return binding.get("display_name", binding["algorithm"])
-
-    def _format_dimension(self, spec):
-        """按当前表头单位格式化字库单字尺寸。"""
-        width, height = spec["width"], spec["height"]
-        if self.dimension_unit == "px":
-            return f"{width} × {height} 像素"
-        dpi = spec["dpi"]
-        return f"{width * 25.4 / dpi:.2f} × {height * 25.4 / dpi:.2f} 毫米"
-
-    def _header_clicked(self, section):
-        if section != self.DIMENSION_COLUMN:
-            return
-        self.dimension_unit = "px" if self.dimension_unit == "mm" else "mm"
-        unit = "像素" if self.dimension_unit == "px" else "毫米"
-        self.table.horizontalHeaderItem(section).setText(f"单字尺寸（{unit}）")
-        for row, project in enumerate(self.projects):
-            self.table.item(row, section).setText(self._format_dimension(project.spec))
 
     def selected(self):
         row = self.table.currentRow()
@@ -394,6 +780,7 @@ class ProjectHome(QWidget):
             available = (True, bool(total), bool(ready), bool(extracted), bool(extracted))
         for control, enabled in zip(self.stage_buttons, available):
             control.setEnabled(enabled and not self.task)
+        self.duplicate_button.setEnabled(bool(project and extracted) and not self.task)
         self.create_button.setEnabled(self.task is None)
         for row in range(self.table.rowCount()):
             actions = self.table.cellWidget(row, self.ACTION_COLUMN)
@@ -444,69 +831,24 @@ class ProjectHome(QWidget):
 
     def add_images(self, project=None):
         project = project or self.selected()
-        if not project or self.task:
-            return
-        dialog = AddImagesDialog(self, project)
-        if not dialog.exec():
-            return
-        source, recursive = dialog.selection()
-        if not str(source):
-            return
-        def add_job(task):
-            return project.add_images(source, recursive, task.report)
-        self.progress.setValue(0)
-        self.progress.show()
-        self.task = CharacterTask(add_job, self)
-        self.task.progress.connect(lambda value, message: (self.progress.setValue(value), self.note.setText(message)))
-        self.task.completed.connect(lambda count: self.add_done(project, count))
-        self.task.failed.connect(self.import_failed)
-        self.task.finished.connect(self.task.deleteLater)
-        self.update_selected()
-        self.task.start()
+        if project and not self.task:
+            self.open_import(project)
 
-    def add_done(self, project, count):
-        self.task = None
-        self.progress.hide()
-        self.refresh()
-        self.note.setText(f"已向 {project.name} 添加 {count} 张原图，请进入原图初始化。")
+    def open_duplicate(self):
+        project = self.selected()
+        if project and not self.task:
+            self.window.open_library_stage(project, 4)
 
     def create(self):
-        if self.task:
-            return
-        dialog = CreateLibraryDialog(self, unavailable_names=[p.name for p in self.projects])
-        if not dialog.exec():
-            return
-        name, source, recursive, spec, algorithms = dialog.selection()
-        bindings = {}
-        for stage, identity in algorithms.items():
-            params = algorithm_parameters(stage, identity)
-            template = "算法默认参数"
-            bindings[stage] = {"algorithm": identity, "template": template, "params": params}
+        if not self.task:
+            self.open_import()
 
-        def import_job(task):
-            return LibraryProject.create(self.libraries, name, source, recursive, spec, bindings, task.report)
-        self.progress.setValue(0)
-        self.progress.show()
-        self.task = CharacterTask(import_job, self)
-        self.task.progress.connect(lambda value, message: (self.progress.setValue(value), self.note.setText(message)))
-        self.task.completed.connect(self.import_done)
-        self.task.failed.connect(self.import_failed)
-        self.task.finished.connect(self.task.deleteLater)
-        self.update_selected()
-        self.task.start()
-
-    def import_done(self, project):
-        self.task = None
-        self.progress.hide()
-        self.refresh()
-        if isinstance(project, LibraryProject):
-            self.window.open_library_stage(project, 0)
-
-    def import_failed(self, message):
-        self.task = None
-        self.progress.hide()
-        self.update_selected()
-        self.note.setText(message)
+    def open_import(self, project=None):
+        self.import_page.open(project)
+        self.window.library_title.setVisible(project is not None)
+        if project:
+            self.window.library_title.setText(f"·  {project.name}")
+        self.window.workspace_stack.setCurrentWidget(self.import_page)
 
 
 class GlyphCanvas(QLabel):
@@ -521,6 +863,7 @@ class GlyphCanvas(QLabel):
         self.image = QImage()
         self.grid = None
         self.drag_start = None
+        self.draggable = False
 
     def display(self, image, grid=None):
         with image.convert("RGBA") as rgba:
@@ -554,8 +897,9 @@ class GlyphCanvas(QLabel):
         painter.end()
 
     def mousePressEvent(self, event):
-        if self.grid and event.button() == Qt.MouseButton.LeftButton:
+        if self.grid and self.draggable and event.button() == Qt.MouseButton.LeftButton:
             self.drag_start = event.position()
+            self.clicked.emit()
         elif event.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit()
             event.accept()
@@ -583,11 +927,13 @@ class GlyphCompareCard(QFrame):
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(4)
         self.canvas = GlyphCanvas()
-        self.canvas.setFixedSize(176, 176)
+        self.canvas.setMinimumSize(112, 90)
+        self.canvas.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.canvas.setCursor(Qt.CursorShape.PointingHandCursor)
         self.canvas.clicked.connect(lambda: self.selected.emit(self.glyph))
-        layout.addWidget(self.canvas, 0, Qt.AlignmentFlag.AlignCenter)
-        self.title = QLabel(f"{glyph.label} · {glyph.page}")
+        layout.addWidget(self.canvas, 1)
+        self.title = QLabel(glyph.label)
+        self.setToolTip(glyph.path.name)
         self.title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.title.setWordWrap(True)
         self.title.setObjectName("muted")
@@ -606,122 +952,126 @@ class GlyphCompareCard(QFrame):
 class GlyphStage(QWidget):
     def __init__(self, window, export=False):
         super().__init__(window)
+        self.window = window
         self.project = None
         self.export = export
         self.task = None
+        self.preview_worker = None
+        self.pending_preview = None
+        self.preview_cache = OrderedDict()
         self.items = []
+        self.visible_glyphs = []
         self.issues = []
-        self.last_saved = None
         self.current = None
+        self.last_saved = None
         self.undo = []
+        self.group = 0
+        self.cards = {}
+        self.coordinated_ids = set()
         root = QVBoxLayout(self)
-        self.title = heading("字库导出" if export else "字形统一")
-        root.addWidget(self.title)
         body = QHBoxLayout()
-        left, left_box = card()
-        left_box.addWidget(heading("字形列表"))
-        self.search = QLineEdit()
-        self.search.setPlaceholderText("查找文字或文件名")
-        self.search.textChanged.connect(self.filter_items)
-        left_box.addWidget(self.search)
-        self.list = QListWidget()
-        self.list.currentItemChanged.connect(self.select)
-        left_box.addWidget(self.list)
-        left.setMaximumWidth(275)
-        body.addWidget(left, 1)
-        center, center_box = card()
-        center_toolbar = QHBoxLayout()
-        center_toolbar.addWidget(heading("成品预览" if export else "田字格预览"))
-        center_toolbar.addStretch()
-        self.compare = QCheckBox("并排显示提取稿")
-        self.compare.toggled.connect(self.preview)
-        center_toolbar.addWidget(self.compare)
-        center_box.addLayout(center_toolbar)
-        preview_row = QHBoxLayout()
-        self.reference = GlyphCanvas()
-        self.reference.hide()
-        preview_row.addWidget(self.reference, 1)
-        self.canvas = GlyphCanvas()
-        self.canvas.clicked.connect(lambda: self.select_current_from_canvas())
-        preview_row.addWidget(self.canvas, 1)
-        if export:
-            center_box.addLayout(preview_row, 1)
-        else:
-            compare_title = heading("同尺寸字形比较")
-            center_box.addWidget(compare_title)
-            self.compare_scroll = QScrollArea()
-            self.compare_scroll.setWidgetResizable(True)
-            self.compare_scroll.setFrameShape(QFrame.Shape.NoFrame)
-            self.compare_container = QWidget()
-            self.compare_grid = QGridLayout(self.compare_container)
-            self.compare_grid.setContentsMargins(4, 4, 4, 4)
-            self.compare_grid.setSpacing(8)
-            self.compare_scroll.setWidget(self.compare_container)
-            center_box.addWidget(self.compare_scroll, 3)
-            self.compare_cards = []
-            center_box.addWidget(QLabel("当前字形精调"), 0)
-            center_box.addLayout(preview_row, 2)
-        body.addWidget(center, 4)
-        right, right_box = card()
-        right.setMaximumWidth(380)
-        self.summary = QLabel()
-        self.summary.setWordWrap(True)
-        right_box.addWidget(self.summary)
-        form = QFormLayout()
-        right_box.addLayout(form)
+        settings, controls = card()
+        settings.setFixedWidth(292)
+        controls.addWidget(heading("导出设置" if export else "字形调整"))
+        self.form = QFormLayout()
+        self.form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        controls.addLayout(self.form)
         self.fields = {}
-        self.timer = QTimer(self, singleShot=True, interval=100)
-        self.timer.timeout.connect(self.preview)
+        self.timer = QTimer(self, singleShot=True, interval=75)
+        self.timer.timeout.connect(self.update_current_preview)
         if export:
-            self.destination = QLineEdit()
-            self.destination.setReadOnly(True)
-            form.addRow("保存位置", self.destination)
-            right_box.addWidget(button("选择导出目录", self.choose_destination))
-            self.coordinated = QCheckBox("已有统一稿时使用统一稿")
-            self.coordinated.setChecked(True)
-            self.coordinated.toggled.connect(self.update_timer)
-            right_box.addWidget(self.coordinated)
-            self.confirmed = QCheckBox("只导出已确认字形")
-            self.confirmed.setChecked(True)
-            right_box.addWidget(self.confirmed)
+            self.destination = QLineEdit(readOnly=True)
+            self.form.addRow("目标目录", self.destination)
+            controls.addWidget(button("更改导出目录", self.choose_destination))
+            self.coordinated = NoWheelComboBox()
+            self.coordinated.addItem("已统一字形优先", True)
+            self.coordinated.addItem("原提取字形", False)
+            self.coordinated.currentIndexChanged.connect(self.filter_items)
+            self.form.addRow("字形来源", self.coordinated)
+            self.scope = NoWheelComboBox()
+            self.scope.addItem("全字库 · 已确认", True)
+            self.scope.addItem("全字库 · 所有单字", False)
+            self.scope.currentIndexChanged.connect(self.filter_items)
+            self.form.addRow("导出范围", self.scope)
             self.conflict = NoWheelComboBox()
-            for label, value in (("遇到同名时停止", "stop"), ("跳过同名", "skip"), ("覆盖同名", "overwrite")):
+            for label, value in (("询问是否覆盖", "ask"), ("跳过同名", "skip"), ("覆盖同名", "overwrite")):
                 self.conflict.addItem(label, value)
-            form.addRow("同名文件", self.conflict)
+            self.form.addRow("遇到同名文件", self.conflict)
         else:
+            self.current_label = QLabel()
+            controls.addWidget(self.current_label)
             self.grid_w, self.grid_h = spin(1, 30000, 600), spin(1, 30000, 600)
-            for text, control in (("田字格宽度（像素）", self.grid_w), ("田字格高度（像素）", self.grid_h)):
-                form.addRow(text, control)
-                control.valueChanged.connect(self.update_timer)
+            basics = ("scale", "rotation", "x", "y")
+            advanced = QWidget()
+            advanced_form = QFormLayout(advanced)
+            advanced_form.setContentsMargins(0, 0, 0, 0)
             for key, label, low, high in (
-                ("scale", "缩放（%）", 5, 500), ("stretch_x", "水平拉伸（%）", 5, 500),
-                ("stretch_y", "垂直拉伸（%）", 5, 500), ("rotation", "旋转（°）", -180, 180),
+                ("scale", "等比缩放（%）", 5, 500), ("rotation", "旋转（°）", -180, 180),
                 ("x", "水平移动（%）", -100, 100), ("y", "垂直移动（%）", -100, 100),
-                ("shear", "斜切（%）", -80, 80), ("perspective", "透视扭曲（%）", -80, 80)):
-                self.fields[key] = spin(low, high, TRANSFORM[key])
-                self.fields[key].valueChanged.connect(self.update_timer)
-                form.addRow(label, self.fields[key])
-            self.canvas.moved.connect(self.move_glyph)
-            adjustments = QHBoxLayout()
-            adjustments.addWidget(button("撤销", self.undo_adjustment))
-            adjustments.addWidget(button("重置变换", lambda: self.set_transform(TRANSFORM)))
-            right_box.addLayout(adjustments)
+                ("stretch_x", "水平拉伸（%）", 5, 500), ("stretch_y", "垂直拉伸（%）", 5, 500),
+                ("shear", "斜切（%）", -80, 80), ("perspective", "透视（%）", -80, 80)):
+                control = self.fields[key] = spin(low, high, TRANSFORM[key])
+                control.valueChanged.connect(self.update_timer)
+                (self.form if key in basics else advanced_form).addRow(label, control)
+            for label, field in (("田字格宽度（像素）", self.grid_w), ("田字格高度（像素）", self.grid_h)):
+                advanced_form.addRow(label, field)
+                field.valueChanged.connect(self.update_timer)
+            toggle = button("变形与田字格设置", advanced.setVisible)
+            toggle.setCheckable(True)
+            controls.addWidget(toggle)
+            controls.addWidget(advanced)
+            advanced.hide()
+            self.adjustment_panel = advanced
+            row = QHBoxLayout()
+            row.addWidget(button("撤销", self.undo_adjustment))
+            row.addWidget(button("恢复原字形", self.reset_adjustment))
+            controls.addLayout(row)
             self.undo_shortcut = QShortcut(QKeySequence.Undo, self)
             self.undo_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             self.undo_shortcut.activated.connect(self.undo_adjustment)
-            right_box.addWidget(button("批量统一剩余字形", self.start_coordination))
-        right_box.addStretch(1)
-        self.action = button("开始导出" if export else "保存当前字形",
+            controls.addWidget(button("批量统一剩余字形", self.start_coordination))
+        self.summary = QLabel(wordWrap=True)
+        controls.addWidget(self.summary)
+        controls.addStretch(1)
+        self.action = button("导出单字" if export else "保存调整",
                              self.start_export if export else self.save_glyph, True)
-        right_box.addWidget(self.action)
-        body.addWidget(right, 2)
+        controls.addWidget(self.action)
+        if not export:
+            controls.addWidget(button("前往字库导出", self.open_export))
+        self.settings_panel = settings
+        body.addWidget(settings)
+        center, view = card()
+        bar = QHBoxLayout()
+        bar.addWidget(heading("导出预览" if export else "字形对照"))
+        bar.addStretch()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("查找文字或文件名")
+        self.search.textChanged.connect(self.filter_items)
+        if not export:
+            bar.addWidget(self.search)
+        view.addLayout(bar)
+        self.grid = QGridLayout()
+        self.grid.setSpacing(8)
+        view.addLayout(self.grid, 1)
+        self.export_counts = QLabel(wordWrap=True)
+        if export:
+            view.addWidget(self.export_counts)
+        navigation = QHBoxLayout()
+        self.prev = button("上一组", lambda: self.change_group(-1))
+        self.next = button("下一组", lambda: self.change_group(1))
+        self.group_label = QLabel()
+        navigation.addWidget(self.prev)
+        navigation.addWidget(self.next)
+        navigation.addWidget(self.group_label)
+        navigation.addStretch()
+        view.addLayout(navigation)
+        body.addWidget(center, 1)
         root.addLayout(body, 1)
         footer = QHBoxLayout()
-        self.note = QLabel()
-        self.note.setWordWrap(True)
+        self.note = QLabel(wordWrap=True)
         footer.addWidget(self.note, 1)
         self.progress = QProgressBar()
-        self.cancel = button("停止任务", self.cancel_export)
+        self.cancel = button("取消任务", self.cancel_export)
         for widget in (self.progress, self.cancel):
             widget.hide()
             footer.addWidget(widget)
@@ -730,105 +1080,39 @@ class GlyphStage(QWidget):
     def load(self, project):
         self.project = project
         self.current = None
-        self._displayed_adjustment = None
+        self.pending_preview = None
+        self.items = []
+        self.visible_glyphs = []
         self.issues = []
-        self.items = list(project.glyphs(self.issues))
-        self.title.setText(f"{'字库导出' if self.export else '字形统一'}  ·  {project.name}")
+        self.group = 0
+        self.preview_cache.clear()
+        self.refresh_group()
         spec = project.spec
-        self.summary.setText(f"{len(self.items)} 个已保存字形\n"
-                             f"{spec['width']} × {spec['height']} 像素  ·  {spec['dpi']} DPI  ·  {spec['format'].upper()}")
-        if self.issues:
-            self.summary.setText(self.summary.text() + f"\n{len(self.issues)} 项需核对")
-        self.summary.setToolTip("\n".join(self.issues[:12]))
+        self.summary.setText(f"{spec['format'].upper()} · {spec['dpi']} DPI\n{spec['width']} × {spec['height']} 像素")
         if self.export:
-            self.destination.setText(str(project.directory / "导出"))
+            self.destination.setText(str(project.exported))
         else:
             self.grid_w.setMaximum(spec["width"])
             self.grid_h.setMaximum(spec["height"])
+
+        def run(task):
+            issues = []
+            task.report(0, "正在查找字库单字")
+            glyphs = list(project.glyphs(issues))
+            task.report(70, "正在读取字形状态")
+            coordinated = {glyph.uid for glyph in glyphs if project.coordinated_path(glyph)}
+            return {"glyphs": glyphs, "issues": issues, "coordinated": coordinated}
+
+        self.start_task(run, self.load_done)
+
+    def load_done(self, result):
+        self.finish_task()
+        if "error" in result:
+            self.note.setText(result["error"])
+            return
+        self.items, self.issues = result["glyphs"], result["issues"]
+        self.coordinated_ids = result["coordinated"]
         self.filter_items()
-        if self.list.count() and not self.current:
-            self.list.setCurrentRow(0)
-        self.preview()
-        self.action.setEnabled(bool(self.items))
-        self._refresh_compare_wall()
-
-    def select_current_from_canvas(self):
-        if self.current:
-            self._select_glyph_in_list(self.current)
-
-    def _select_glyph_in_list(self, glyph):
-        for row in range(self.list.count()):
-            if self.list.item(row).data(Qt.ItemDataRole.UserRole) == glyph:
-                self.list.setCurrentRow(row)
-                return
-
-    def _clear_compare_wall(self):
-        if not hasattr(self, "compare_grid"):
-            return
-        for card in getattr(self, "compare_cards", []):
-            self.compare_grid.removeWidget(card)
-            card.setParent(None)
-            card.deleteLater()
-        self.compare_cards = []
-        while self.compare_grid.count():
-            item = self.compare_grid.takeAt(0)
-            widget = item.widget()
-            if widget:
-                widget.deleteLater()
-
-    def _render_compare_glyph(self, glyph):
-        from .exporting import read_text_image
-        spec = self.project.spec
-        size = (spec["width"], spec["height"])
-        ready = self.project.coordinated_path(glyph)
-        if ready:
-            return read_text_image(ready)
-        saved = self.project.coordinate_record(glyph)
-        transform = saved.get("transform", TRANSFORM)
-        grid = tuple(saved.get("grid", size))
-        return render_glyph(glyph.path, size, grid, transform, glyph.margin)
-
-    def _refresh_compare_wall(self):
-        if self.export or not hasattr(self, "compare_grid") or not self.project:
-            return
-        self._clear_compare_wall()
-        spec = self.project.spec
-        grid = (spec["width"] / max(1, spec["width"]),
-                spec["height"] / max(1, spec["height"]))
-        # 限制一次生成的卡片数，兼顾大字库的响应速度和相邻字形的比较范围。
-        visible = self.items[:96]
-        for index, glyph in enumerate(visible):
-            card = GlyphCompareCard(glyph)
-            self.compare_cards.append(card)
-            card.set_selected(glyph == self.current)
-            card.selected.connect(self._select_glyph_in_list)
-            try:
-                with self._render_compare_glyph(glyph) as image:
-                    card.display(image, grid)
-            except (OSError, ValueError) as exc:
-                card.title.setText(f"{glyph.label} · 无法预览")
-                card.canvas.setText(str(exc))
-            self.compare_grid.addWidget(card, index // 4, index % 4)
-        self.compare_container.adjustSize()
-
-    def filter_items(self):
-        filter_text = self.search.text().strip().casefold()
-        current = self.current
-        self.list.blockSignals(True)
-        self.list.clear()
-        selected = None
-        for glyph in self.items:
-            if filter_text in f"{glyph.label} {glyph.path.name}".casefold():
-                item = QListWidgetItem(f"{glyph.label}    ·    {glyph.page}")
-                item.setToolTip(glyph.path.name)
-                item.setData(Qt.ItemDataRole.UserRole, glyph)
-                self.list.addItem(item)
-                if glyph == current:
-                    selected = item
-        self.list.setCurrentItem(selected)
-        self.list.blockSignals(False)
-        if selected is None and current is None and self.list.count():
-            self.list.setCurrentRow(0)
 
     def settings(self):
         return ({key: value.value() for key, value in self.fields.items()},
@@ -840,119 +1124,253 @@ class GlyphStage(QWidget):
         if self.export or self.current is None or self.settings() == self.last_saved:
             return True
         from .desktop import ask_message
-        if ask_message(self, "字形尚未保存", "当前调整尚未保存。丢弃这次调整？", "丢弃调整", "继续编辑"):
-            self.restore()
+        if ask_message(self, "字形尚未保存", "当前调整尚未保存，是否丢弃？", "丢弃调整", "继续编辑"):
+            self.apply_settings(*self.last_saved)
             return True
         return False
 
-    def select(self, item, previous):
-        if not item:
+    def filter_items(self, *_):
+        if not self.project or self.task:
             return
+        query = self.search.text().strip().casefold()
+        visible = ([glyph for glyph in self.items if not self.scope.currentData() or glyph.status == "已确认"]
+                   if self.export else [glyph for glyph in self.items
+                       if query in f"{glyph.label} {glyph.path.name}".casefold()])
+        if not self.export and self.current not in visible and not self.can_leave():
+            return
+        self.visible_glyphs = visible
+        self.group = visible.index(self.current) // self.group_size if self.current in visible else 0
+        self.refresh_group()
+
+    @property
+    def group_size(self):
+        return 4 if self.export else 6
+
+    def change_group(self, delta):
         if not self.can_leave():
-            blocked = self.list.blockSignals(True)
-            self.list.setCurrentItem(previous)
-            self.list.blockSignals(blocked)
             return
-        self.current = item.data(Qt.ItemDataRole.UserRole)
-        if not self.export:
-            spec = self.project.spec
-            saved = self.project.coordinate_record(self.current)
-            self.last_saved = (saved.get("transform", TRANSFORM),
-                               tuple(saved.get("grid", [spec["width"], spec["height"]])))
-            self.restore()
-            self.undo = []
-            self._displayed_adjustment = self.last_saved
-        self.preview()
-        self._refresh_compare_wall()
+        self.current = None
+        self.group += delta
+        self.refresh_group()
 
-    def set_transform(self, values):
+    def refresh_group(self):
+        self.timer.stop()
+        for tile in self.cards.values():
+            self.grid.removeWidget(tile)
+            tile.hide()
+            tile.deleteLater()
+        self.cards.clear()
+        start = self.group * self.group_size
+        shown = self.visible_glyphs[start:start + self.group_size]
+        columns = 4 if self.export else 3
+        for col in range(columns):
+            self.grid.setColumnStretch(col, 1)
+        for row in range(1 if self.export else 2):
+            self.grid.setRowStretch(row, 1)
+        for index, glyph in enumerate(shown):
+            tile = GlyphCompareCard(glyph)
+            if self.export:
+                tile.title.setText(f"{glyph.path.stem}.{self.project.spec['format']}")
+            else:
+                tile.selected.connect(self.select_glyph)
+                tile.canvas.moved.connect(lambda x, y, item=glyph: self.move_glyph(item, x, y))
+            self.grid.addWidget(tile, index // columns, index % columns)
+            self.cards[glyph.uid] = tile
+        groups = (len(self.visible_glyphs) + self.group_size - 1) // self.group_size
+        self.prev.setEnabled(self.group > 0)
+        self.next.setEnabled(self.group + 1 < groups)
+        self.group_label.setText(f"第 {self.group + 1} 组 / 共 {groups} 组" if groups else "暂无可预览的单字")
+        self.action.setEnabled(bool(shown) and self.task is None)
+        if self.export:
+            unified = sum(glyph.uid in self.coordinated_ids for glyph in self.visible_glyphs) if self.coordinated.currentData() else 0
+            total = len(self.visible_glyphs)
+            self.export_counts.setText(f"将导出 {total} 字        使用统一字形 {unified} 字        "
+                                       f"使用原提取字形 {total - unified} 字        "
+                                       f"跳过待校对 {len(self.items) - total} 字")
+        else:
+            self.current = self.current if self.current in shown else None
+            if shown and not self.current:
+                self.select_glyph(shown[0], redraw=False)
+            elif self.current:
+                self.highlight_current()
+            else:
+                self.current_label.clear()
+        self.request_previews(shown)
+
+    def highlight_current(self):
+        for tile in self.cards.values():
+            selected = tile.glyph == self.current
+            tile.set_selected(selected)
+            tile.canvas.draggable = selected
+
+    def select_glyph(self, glyph, redraw=True):
+        if glyph == self.current or not self.can_leave():
+            return
+        previous = self.current
+        self.current = glyph
+        spec = self.project.spec
+        saved = self.project.coordinate_record(glyph)
+        self.last_saved = (saved.get("transform", TRANSFORM),
+                           tuple(saved.get("grid", [spec["width"], spec["height"]])))
+        self.apply_settings(*self.last_saved)
+        self._displayed_adjustment = self.last_saved
+        self.undo.clear()
+        self.current_label.setText(f"当前字 · {glyph.label}")
+        self.highlight_current()
+        if redraw:
+            self.request_previews([item for item in (previous, glyph) if item and item.uid in self.cards])
+
+    def apply_settings(self, transform, grid):
         for key, control in self.fields.items():
-            control.setValue(values[key])
+            control.setValue(transform[key])
+        self.grid_w.setValue(grid[0])
+        self.grid_h.setValue(grid[1])
+        self.timer.stop()
 
-    def restore(self):
-        if self.last_saved:
-            transform, grid = self.last_saved
-            self.set_transform(transform)
-            self.grid_w.setValue(grid[0])
-            self.grid_h.setValue(grid[1])
+    def reset_adjustment(self):
+        if self.current:
+            self.apply_settings(TRANSFORM, (self.project.spec["width"], self.project.spec["height"]))
+            self.update_current_preview()
 
-    def move_glyph(self, x, y):
-        if not self.export:
+    def move_glyph(self, glyph, x, y):
+        if glyph == self.current and not self.task:
             self.fields["x"].setValue(round(self.fields["x"].value() + x))
             self.fields["y"].setValue(round(self.fields["y"].value() + y))
 
     def update_timer(self):
-        if self.current:
+        if self.current and not self.task:
             self.timer.start()
 
     def undo_adjustment(self):
-        if not self.undo or self.task:
-            return
-        transform, grid = self.undo.pop()
-        self.set_transform(transform)
-        self.grid_w.setValue(grid[0])
-        self.grid_h.setValue(grid[1])
-        self._displayed_adjustment = (transform, grid)
-        self.preview()
+        if self.undo and not self.task:
+            transform, grid = self.undo.pop()
+            self.apply_settings(transform, grid)
+            self._displayed_adjustment = (transform, grid)
+            self.update_current_preview()
 
-    def render(self):
-        from .exporting import read_text_image
-        spec = self.project.spec
-        size = (spec["width"], spec["height"])
-        if self.export:
-            ready = self.project.coordinated_path(self.current) if self.coordinated.isChecked() else None
-            if ready:
-                return read_text_image(ready), None
-            transform, grid = TRANSFORM, size
-        else:
-            transform, grid = self.settings()
-        return render_glyph(self.current.path, size, grid, transform, self.current.margin), (
-                            None if self.export else (grid[0]/size[0], grid[1]/size[1]))
+    def update_current_preview(self):
+        if self.current and not self.task:
+            values = self.settings()
+            if values != self._displayed_adjustment:
+                self.undo.append(self._displayed_adjustment)
+                self._displayed_adjustment = values
+            self.request_previews([self.current])
 
-    def preview(self):
+    def request_previews(self, glyphs):
+        pending = {item[0].uid: item for item in self.pending_preview or ()}
+        use_coordinated = not self.export or self.coordinated.currentData()
+        for glyph in glyphs:
+            tile = self.cards[glyph.uid]
+            adjustment = self.settings() if not self.export and glyph == self.current else None
+            key = (glyph.uid, use_coordinated, repr(adjustment))
+            tile.preview_key = key
+            if key in self.preview_cache:
+                image, grid = self.preview_cache[key]
+                tile.canvas.image, tile.canvas.grid = image, grid
+                tile.canvas.update()
+                self.preview_cache.move_to_end(key)
+                pending.pop(glyph.uid, None)
+            else:
+                pending[glyph.uid] = (glyph, key, adjustment, use_coordinated)
+        pending = [item for uid, item in pending.items() if uid in self.cards]
+        self.pending_preview = pending or None
+        if self.pending_preview and not self.preview_worker:
+            self.start_preview()
+
+    def start_preview(self):
         from .exporting import read_text_image
-        if not self.current:
-            self.canvas.image = QImage()
-            self.canvas.update()
-            self.note.setText("请先在单字提取阶段保存单字图片。")
+        pending = self.pending_preview
+        self.pending_preview = None
+        project, export = self.project, self.export
+        size = (project.spec["width"], project.spec["height"])
+
+        def run(task):
+            results = []
+            for glyph, key, adjustment, use_coordinated in pending:
+                if adjustment:
+                    transform, grid = adjustment
+                else:
+                    saved = project.coordinate_record(glyph) if use_coordinated else {}
+                    transform, grid = saved.get("transform", TRANSFORM), tuple(saved.get("grid", size))
+                try:
+                    ready = project.coordinated_path(glyph) if use_coordinated and adjustment is None else None
+                    image = read_text_image(ready) if ready else render_glyph(
+                        glyph.path, size, grid, transform, glyph.margin, preview_limit=520)
+                    with image:
+                        image.thumbnail((520, 520), Image.Resampling.LANCZOS)
+                        preview = image.toqimage()
+                    ratio = None if export else (grid[0] / size[0], grid[1] / size[1])
+                    results.append((glyph.uid, key, preview, ratio, ""))
+                except (OSError, ValueError) as exc:
+                    results.append((glyph.uid, key, QImage(), None, str(exc)))
+            return project.directory, results
+
+        worker = self.preview_worker = CharacterTask(run, self)
+        worker.completed.connect(self.show_previews)
+        worker.failed.connect(self.note.setText)
+        worker.finished.connect(self.preview_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def show_previews(self, result):
+        directory, results = result
+        if self.project.directory != directory:
             return
-        if not self.export:
-            current = self.settings()
-            previous = getattr(self, "_displayed_adjustment", self.last_saved)
-            if isinstance(previous, tuple) and current != previous:
-                self.undo.append(previous)
-            self._displayed_adjustment = current
-        self.reference.setVisible(self.compare.isChecked())
-        try:
-            image, grid = self.render()
-            with image:
-                self.canvas.display(image, grid)
-            if self.compare.isChecked():
-                with read_text_image(self.current.path) as reference:
-                    self.reference.display(reference)
-            self.note.setText(self.current.path.name)
-            self._refresh_compare_wall()
-        except (OSError, ValueError) as exc:
-            self.note.setText(str(exc))
+        for uid, key, image, grid, error in results:
+            tile = self.cards.get(uid)
+            if not tile or getattr(tile, "preview_key", None) != key:
+                continue
+            tile.canvas.image, tile.canvas.grid = image, grid
+            tile.canvas.setText("无法预览" if error else "")
+            tile.canvas.setToolTip(error)
+            tile.canvas.update()
+            if not error:
+                self.preview_cache[key] = image, grid
+        while len(self.preview_cache) > 36:
+            self.preview_cache.popitem(last=False)
+
+    def preview_finished(self):
+        self.preview_worker = None
+        if self.pending_preview:
+            self.start_preview()
+
+    def open_export(self):
+        if self.can_leave():
+            self.window.open_library_stage(self.project, 3)
 
     def save_glyph(self):
         if not self.current or self.task:
             return
-        try:
-            image, _ = self.render()
-            transform, grid = self.settings()
-            with image:
-                self.project.save_coordinated(self.current, image, transform, grid)
-            self.last_saved = transform, grid
-            self.note.setText("已保存当前字形")
-        except (OSError, ValueError) as exc:
-            self.note.setText(str(exc))
+        glyph, project = self.current, self.project
+        transform, grid = self.settings()
+        size = (project.spec["width"], project.spec["height"])
+
+        def run(task):
+            task.report(10, "正在渲染当前字形")
+            with render_glyph(glyph.path, size, grid, transform, glyph.margin) as image:
+                task.report(80, "正在保存当前字形")
+                project.save_coordinated(glyph, image, transform, grid)
+            return {"saved": True}
+
+        def done(result):
+            self.finish_task()
+            if result.get("saved"):
+                self.last_saved = transform, grid
+                self.coordinated_ids.add(glyph.uid)
+                self.preview_cache.pop((glyph.uid, True, "None"), None)
+                self._displayed_adjustment = self.last_saved
+                self.request_previews([glyph])
+                self.note.setText("已保存当前字形。")
+            elif "error" in result:
+                self.note.setText(result["error"])
+
+        self.start_task(run, done)
 
     def start_coordination(self):
         if not self.project or self.task or not self.current:
             return
         project = self.project
-        work = [glyph for glyph in self.items if not project.coordinated_path(glyph)]
+        work = [glyph for glyph in self.items if glyph.uid not in self.coordinated_ids]
         if not work:
             self.note.setText("所有字形均已有统一稿。")
             return
@@ -963,7 +1381,7 @@ class GlyphStage(QWidget):
             return
         size = (project.spec["width"], project.spec["height"])
         def run(task):
-            complete, errors = 0, []
+            completed, errors = [], []
             for index, glyph in enumerate(work):
                 if task.isInterruptionRequested():
                     break
@@ -973,15 +1391,18 @@ class GlyphStage(QWidget):
                         if task.isInterruptionRequested():
                             break
                         project.save_coordinated(glyph, pixels, transform, grid)
-                    complete += 1
+                    completed.append(glyph.uid)
                 except (OSError, ValueError) as exc:
                     errors.append(f"{glyph.path.name} · {exc}")
-            return {"count": complete, "errors": errors,
+            return {"count": len(completed), "completed": completed, "errors": errors,
                     "cancelled": task.isInterruptionRequested()}
         self.start_task(run, self.coordination_done)
 
     def coordination_done(self, result):
         self.finish_task()
+        self.coordinated_ids.update(result.get("completed", ()))
+        self.preview_cache.clear()
+        self.refresh_group()
         self.note.setText(result.get("error") or
                           f"{'已停止' if result.get('cancelled') else '统一完成'} · 保存 {result['count']} 字 · "
                           f"失败 {len(result['errors'])} 字")
@@ -1004,12 +1425,21 @@ class GlyphStage(QWidget):
             if not ask_message(self, "部分字形需要核对",
                     "\n".join(self.issues[:10]) + "\n\n是否导出其余可用字形？", "导出可用字形", "返回核对"):
                 return
-        selected = [glyph for glyph in self.items if not self.confirmed.isChecked() or glyph.status == "已确认"]
+        selected = list(self.visible_glyphs)
         if not selected:
             self.note.setText("当前范围没有可导出的字形。")
             return
         project, destination = self.project, Path(self.destination.text())
-        coordinated, conflict = self.coordinated.isChecked(), self.conflict.currentData()
+        coordinated, conflict = self.coordinated.currentData(), self.conflict.currentData()
+        if conflict == "ask":
+            from .desktop import ask_message
+            existing = sum((destination / f"{glyph.path.stem}.{project.spec['format']}").is_file()
+                           for glyph in selected)
+            if existing and not ask_message(self, "导出文件已存在",
+                                              f"目标目录有 {existing} 个同名文件，是否覆盖？",
+                                              "覆盖同名文件", "取消"):
+                return
+            conflict = "overwrite" if existing else "stop"
         def run(task):
             result = export_library(project, selected, destination, coordinated, conflict, task.report)
             write_json(project.metadata / "最近导出.json", result)
@@ -1022,28 +1452,35 @@ class GlyphStage(QWidget):
         self.task.completed.connect(finished)
         self.task.failed.connect(lambda error: finished({"error": error}))
         self.task.finished.connect(self.task.deleteLater)
+        self.timer.stop()
         self.action.setEnabled(False)
-        self.adjustments_enabled(False)
-        self.list.setEnabled(False)
+        if self.export:
+            self.action.setText("正在导出" if self.items else "正在读取")
+        self.settings_panel.setEnabled(False)
         self.search.setEnabled(False)
+        self.prev.setEnabled(False)
+        self.next.setEnabled(False)
+        for card in self.cards.values():
+            card.setEnabled(False)
         self.progress.setValue(0)
         self.progress.show()
         self.cancel.show()
         self.task.start()
 
     def finish_task(self):
+        self.task.wait()
         self.task = None
         self.progress.hide()
         self.cancel.hide()
-        self.action.setEnabled(bool(self.items))
-        self.adjustments_enabled(True)
-        self.list.setEnabled(True)
+        self.action.setEnabled(bool(self.visible_glyphs))
+        if self.export:
+            self.action.setText("导出单字")
+        self.settings_panel.setEnabled(True)
         self.search.setEnabled(True)
-
-    def adjustments_enabled(self, enabled):
-        if not self.export:
-            for control in (self.grid_w, self.grid_h, *self.fields.values()):
-                control.setEnabled(enabled)
+        self.prev.setEnabled(self.group > 0)
+        self.next.setEnabled((self.group + 1) * self.group_size < len(self.visible_glyphs))
+        for card in self.cards.values():
+            card.setEnabled(True)
 
     def export_done(self, result):
         self.finish_task()

@@ -7,7 +7,38 @@ from .baseline_v1 import segmentation as _base
 
 
 CharacterRegion = _base.CharacterRegion
-SEGMENTATION_VERSION = _base.SEGMENTATION_VERSION + 1
+SEGMENTATION_VERSION = _base.SEGMENTATION_VERSION + 2
+
+
+def _pad_recovered_edges(binary, boxes, index, original, padding):
+    """沿补笔移动过的框边留白，遇到邻框或墨迹即停止。"""
+    box = boxes[index]
+    height, width = binary.shape
+    for side, edge in enumerate(box):
+        if edge == original[side]:
+            continue
+        axis = side % 2
+        across = 1 - axis
+        leading = side < 2
+        limit = max(0, edge - padding) if leading else min((width, height)[axis], edge + padding)
+        for other_index, other in enumerate(boxes):
+            if other_index == index or not _base._overlap(
+                box[across], box[across + 2], other[across], other[across + 2]
+            ):
+                continue
+            if leading and other[axis] < edge:
+                limit = max(limit, min(edge, other[axis + 2]))
+            elif not leading and other[axis + 2] > edge:
+                limit = min(limit, max(edge, other[axis]))
+        if limit == edge:
+            continue
+        start, stop = sorted((edge, limit))
+        x0, y0, x1, y1 = box
+        strip = binary[y0:y1, start:stop] if axis == 0 else binary[start:stop, x0:x1]
+        occupied = np.flatnonzero(np.any(strip, axis=axis))
+        if occupied.size:
+            limit = start + int(occupied[-1] + 1 if leading else occupied[0])
+        box[side] = limit
 
 
 def _expand_boundary_strokes(binary: np.ndarray, regions: list[CharacterRegion], reading_order: str):
@@ -21,40 +52,43 @@ def _expand_boundary_strokes(binary: np.ndarray, regions: list[CharacterRegion],
     minimum_area = max(12, int(binary.size * 0.00000005))
     glyph_size = float(np.median([max(region.width, region.height) for region in regions]))
     search = max(8, int(round(glyph_size * 0.32)))
-    boxes = [[region.x, region.y, region.x + region.width, region.y + region.height]
-             for region in regions]
+    original_boxes = [[region.x, region.y, region.x + region.width, region.y + region.height]
+                      for region in regions]
+    boxes = np.array(original_boxes, dtype=np.int64)
+    x0, y0, x1, y1 = boxes.T
+    vertical = reading_order == "vertical_rl"
+    ambiguity = max(3, search * 0.12)
 
-    for component in range(1, count):
-        if areas[component] < minimum_area:
-            continue
+    # 按原连通域顺序更新字框，每次只批量计算当前笔画的归属距离。
+    for component in np.flatnonzero(areas[1:] >= minimum_area) + 1:
+        if vertical:
+            start, end, near_start, near_end = x0, x1, y0, y1
+        else:
+            start, end, near_start, near_end = y0, y1, x0, x1
         left, top, width, height, _ = map(int, stats[component, :5])
         right, bottom = left + width, top + height
-        center_x, center_y = (left + right) / 2, (top + bottom) / 2
-        candidates = []
-        for index, (x0, y0, x1, y1) in enumerate(boxes):
-            gap_x = max(x0 - right, left - x1, 0)
-            gap_y = max(y0 - bottom, top - y1, 0)
-            overlap_x = max(0, min(x1, right) - max(x0, left))
-            overlap_y = max(0, min(y1, bottom) - max(y0, top))
-            if reading_order == "vertical_rl":
-                aligned = overlap_x >= min(width, x1 - x0) * 0.12
-                distance = gap_y + abs(center_x - (x0 + x1) / 2) * 0.35
-            else:
-                aligned = overlap_y >= min(height, y1 - y0) * 0.12
-                distance = gap_x + abs(center_y - (y0 + y1) / 2) * 0.35
-            if aligned and distance <= search:
-                candidates.append((distance, index))
-        if not candidates:
+        if vertical:
+            lo, hi, span, side_lo, side_hi = left, right, width, top, bottom
+        else:
+            lo, hi, span, side_lo, side_hi = top, bottom, height, left, right
+        overlap = np.maximum(0, np.minimum(end, hi) - np.maximum(start, lo))
+        gap = np.maximum(0, np.maximum(near_start - side_hi, side_lo - near_end))
+        distance = gap + np.abs((lo + hi) / 2 - (start + end) / 2) * 0.35
+        candidates = np.where((overlap >= np.minimum(span, end - start) * 0.12)
+                              & (distance <= search), distance, np.inf)
+        owner = int(candidates.argmin())
+        best = candidates[owner]
+        if not np.isfinite(best) or np.count_nonzero(candidates < best + ambiguity) > 1:
             continue
-        candidates.sort()
-        _, owner = candidates[0]
-        if len(candidates) > 1 and candidates[1][0] < candidates[0][0] + max(3, search * 0.12):
-            continue
-        box = boxes[owner]
-        boxes[owner] = [min(box[0], left), min(box[1], top),
-                        max(box[2], right), max(box[3], bottom)]
+        boxes[owner] = [min(x0[owner], left), min(y0[owner], top),
+                        max(x1[owner], right), max(y1[owner], bottom)]
 
-    for region, (left, top, right, bottom) in zip(regions, boxes):
+    boxes = boxes.tolist()
+    padding = max(2, round(glyph_size * 0.05))
+    for index, region in enumerate(regions):
+        if region.boundary_mode == "rectangle" and boxes[index] != original_boxes[index]:
+            _pad_recovered_edges(binary, boxes, index, original_boxes[index], padding)
+        left, top, right, bottom = boxes[index]
         region.x = left
         region.y = top
         region.width = right - left
@@ -65,7 +99,7 @@ def _expand_boundary_strokes(binary: np.ndarray, regions: list[CharacterRegion],
 def segment_characters(alpha: np.ndarray, reading_order: str = "vertical_rl", **params):
     """使用基础分字后补回泰山字形边界附近的独立笔画。"""
     binary = (np.asarray(alpha) > 0).astype(np.uint8)
-    regions = _base.segment_characters(binary, reading_order, **{
+    regions = _base._segment_binary(binary, reading_order, **{
         key: params[key] for key in ("projection_gap_scale", "fragment_gap_scale", "minimum_ink_scale")
         if key in params
     })

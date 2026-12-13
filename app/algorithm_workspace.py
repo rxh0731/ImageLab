@@ -6,21 +6,24 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 
-from PySide6.QtCore import QPointF, QRectF, QSignalBlocker, Qt, QTimer
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSignalBlocker, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPolygonF
-from PySide6.QtWidgets import (QCheckBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
-                               QLineEdit, QProgressBar, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QCheckBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel,
+                               QFrame, QLineEdit, QProgressBar, QScrollArea, QSizePolicy,
+                               QSplitter, QVBoxLayout, QWidget)
 
 from .character_project import segment_page_regions
 from .character_workspace import CharacterTask
-from .desktop import ImageView, _open_preview_image, _preview_level
+from .desktop import (ImageView, PreviewFilenameLabel, _open_preview_image, _preview_level,
+                      build_preview_panel, choose_directory, fit_view_icon)
 from .exporting import read_dpi, read_text_image
 from .library_project import (ALGORITHMS, SUFFIXES, algorithm, algorithm_info, algorithm_parameters,
                               algorithm_users, register_algorithm, save_algorithm_parameters)
 from .library_ui import button, card, heading, spin
-from .ocr_models import DEFAULT_MODEL, MODELS, model_info, recognize_regions as recognize_with_model
+from .ocr_models import DEFAULT_MODEL, model_info, recognize_regions as recognize_with_model
 from .timing import write_timing
-from .widgets import NoWheelComboBox, NoWheelDoubleSpinBox
+from .diagnostics import DiagnosticRun, task_checkpoint
+from .widgets import NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox
 
 STAGES = ("cleanup", "characters", "ocr")
 NAMES = {"cleanup": "抠图", "characters": "分字", "ocr": "文字识别"}
@@ -67,12 +70,17 @@ def load_preview(path, alpha=False):
 class TrialResultView(ImageView):
     """在只读结果画布上绘制字框和识别标注。"""
 
-    def __init__(self):
+    def __init__(self, original_view: ImageView):
         super().__init__("去背景结果")
+        self.original_view = original_view
         self.preserve_preview_alpha = True
         self.regions = []
         self.recognized = False
         self.region_source_size = (1, 1)
+
+    def _image_extent(self) -> tuple[float, float]:
+        # 去背景结果与原图对应同一画幅，分字坐标仍使用结果图的实际像素尺寸。
+        return self.original_view._image_extent()
 
     def show_regions(self, regions, recognized=False):
         self.regions = regions
@@ -82,7 +90,7 @@ class TrialResultView(ImageView):
 
     def paintEvent(self, event):
         super().paintEvent(event)
-        if self.pixmap.isNull() or not self.regions:
+        if self._loading_timer.isActive() or self.pixmap.isNull() or not self.regions:
             return
         image = self._image_rect()
         source_width, source_height = self.region_source_size
@@ -120,6 +128,12 @@ class TrialResultView(ImageView):
                 painter.drawText(tag, Qt.AlignmentFlag.AlignCenter, label)
 
 
+class AlgorithmTrialTask(CharacterTask):
+    """通知界面抠图已结束，后台开始解码结果预览。"""
+
+    preview_started = Signal()
+
+
 class AlgorithmAdjustmentPage(QWidget):
     """管理独立样图的三步试运行和算法参数保存。"""
 
@@ -131,6 +145,8 @@ class AlgorithmAdjustmentPage(QWidget):
         self.temporary = None
         self.trial_worker = None
         self.active = None
+        self.preview_loading_view = None
+        self.preview_loading_view = None
         self.leave_callback = None
         self.sample = None
         self.sample_directory = None
@@ -146,7 +162,8 @@ class AlgorithmAdjustmentPage(QWidget):
         self.active_run = None
         self.controls, self.algorithms, self.panels = {}, {}, {}
         self.run_buttons, self.save_buttons, self.step_status, self.details = {}, {}, {}, {}
-        self.original_view, self.result_view = ImageView("原图"), TrialResultView()
+        self.original_view = ImageView("原图")
+        self.result_view = TrialResultView(self.original_view)
         self.views = (self.original_view, self.result_view)
         self.high_res_timer = QTimer(self, singleShot=True, interval=120)
         self.high_res_timer.timeout.connect(self._load_high_res)
@@ -156,19 +173,25 @@ class AlgorithmAdjustmentPage(QWidget):
             view.high_res_finished.connect(self._after_high_res)
 
         root = QVBoxLayout(self)
-        toolbar = QHBoxLayout()
-        toolbar.addWidget(heading("算法调整"))
-        toolbar.addStretch()
-        self.reset_button = button("重置视图", self.reset_views)
-        root.addLayout(toolbar)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(6)
         self._build_save_panel(root)
 
         body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(4)
+        self.sidebar_frame = QFrame(objectName="libraryCard")
+        self.sidebar_frame.setFixedWidth(302)
+        sidebar_frame_layout = QVBoxLayout(self.sidebar_frame)
+        sidebar_frame_layout.setContentsMargins(6, 6, 6, 6)
+        sidebar = QWidget()
+        sidebar_layout = QVBoxLayout(sidebar)
+        sidebar_layout.setContentsMargins(0, 0, 0, 0)
+        self.sample_selection = self._build_sample_selection()
+
         settings = QWidget()
-        settings.setStyleSheet(
-            "QPushButton, QComboBox, QSpinBox, QDoubleSpinBox { min-height: 22px; }")
         settings_layout = QVBoxLayout(settings)
-        settings_layout.setContentsMargins(0, 0, 6, 0)
+        settings_layout.setContentsMargins(0, 0, 0, 0)
         for stage in STAGES:
             settings_layout.addWidget(self._build_stage(stage))
         settings_layout.addStretch()
@@ -176,62 +199,85 @@ class AlgorithmAdjustmentPage(QWidget):
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setFixedWidth(300)
         scroll.setWidget(settings)
-        body.addWidget(scroll)
+        self.settings_viewport = scroll.viewport()
+        self.settings_viewport.installEventFilter(self)
+        sidebar_layout.addWidget(self.sample_selection)
+        sidebar_layout.addWidget(scroll, 1)
+        sidebar_frame_layout.addWidget(sidebar)
+        body.addWidget(self.sidebar_frame)
 
+        self.preview_frame = QFrame(objectName="panel")
+        preview_frame_layout = QVBoxLayout(self.preview_frame)
+        preview_frame_layout.setContentsMargins(8, 6, 8, 6)
         preview_area = QWidget()
-        preview_layout = QVBoxLayout(preview_area)
+        preview_layout = QGridLayout(preview_area)
         preview_layout.setContentsMargins(0, 0, 0, 0)
-        preview_toolbar = QHBoxLayout()
-        preview_toolbar.setContentsMargins(0, 0, 0, 0)
+        preview_layout.setRowStretch(0, 1)
 
-        self.choose_button = button("选择样图目录", self.choose_sample_directory)
-        self.sample_path_label = QLabel("未选择样图目录")
-        self.sample_path_label.setObjectName("muted")
-        self.sample_path_label.setToolTip("样图目录")
-        self.recursive_samples = QCheckBox("遍历子目录")
-        self.recursive_samples.toggled.connect(self._sample_scope_changed)
         self.previous_sample_button = button("上一张", lambda: self._navigate_sample(-1))
         self.next_sample_button = button("下一张", lambda: self._navigate_sample(1))
+        for control in (self.previous_sample_button, self.next_sample_button):
+            control.setMinimumWidth(72)
 
-        original_controls = QWidget()
-        original_controls_layout = QHBoxLayout(original_controls)
-        original_controls_layout.setContentsMargins(0, 0, 0, 0)
-        original_controls_layout.addWidget(self.choose_button)
-        original_controls_layout.addWidget(self.sample_path_label, 1)
-        original_controls_layout.addWidget(self.recursive_samples)
-        original_controls_layout.addWidget(self.previous_sample_button)
-        original_controls_layout.addWidget(self.next_sample_button)
-
-        result_controls = QWidget()
-        result_controls_layout = QHBoxLayout(result_controls)
-        result_controls_layout.setContentsMargins(0, 0, 0, 0)
-        result_controls_layout.addStretch()
-        result_controls_layout.addWidget(self.reset_button)
-        result_controls_layout.addStretch()
-
-        preview_toolbar.addWidget(original_controls, 1)
-        preview_toolbar.addWidget(result_controls, 1)
-        preview_layout.addLayout(preview_toolbar)
+        paging = QWidget()
+        paging_layout = QHBoxLayout(paging)
+        paging_layout.setContentsMargins(0, 0, 0, 0)
+        paging_layout.setSpacing(8)
+        paging_layout.addWidget(self.previous_sample_button)
+        paging_layout.addWidget(self.next_sample_button)
+        self.sample_page_label = QLabel("0 / 0", objectName="muted")
+        self.sample_page_label.setMinimumWidth(85)
+        self.sample_page_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        paging_layout.addWidget(self.sample_page_label)
+        jump_group = QWidget()
+        jump_group.setFixedSize(150, 36)
+        jump_layout = QHBoxLayout(jump_group)
+        jump_layout.setContentsMargins(0, 0, 0, 0)
+        jump_layout.setSpacing(4)
+        jump_label = QLabel("跳至", alignment=Qt.AlignmentFlag.AlignCenter)
+        jump_label.setFixedSize(38, 36)
+        self.sample_jump = NoWheelSpinBox()
+        self.sample_jump.setRange(1, 1)
+        self.sample_jump.setFixedSize(106, 36)
+        self.sample_jump.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.sample_jump.setKeyboardTracking(False)
+        self.sample_jump.setToolTip("输入图片序号后按 Enter 跳转")
+        self.sample_jump.editingFinished.connect(self._jump_to_sample)
+        jump_label.setBuddy(self.sample_jump)
+        jump_layout.addWidget(jump_label)
+        jump_layout.addWidget(self.sample_jump)
+        paging_layout.addWidget(jump_group)
 
         self.original_title = QLabel("原图")
         self.result_title = QLabel("处理效果")
-        preview_row = QHBoxLayout()
-        preview_row.setContentsMargins(0, 0, 0, 0)
-        original_frame, original_layout = card()
-        original_layout.setContentsMargins(5, 5, 5, 5)
-        original_layout.addWidget(self.original_title)
-        original_layout.addWidget(self.original_view, 1)
-        preview_row.addWidget(original_frame, 1)
-
-        result_frame, result_layout = card()
-        result_layout.setContentsMargins(5, 5, 5, 5)
-        result_layout.addWidget(self.result_title)
-        result_layout.addWidget(self.result_view, 1)
-        preview_row.addWidget(result_frame, 1)
-        preview_layout.addLayout(preview_row, 1)
-        body.addWidget(preview_area, 1)
+        self.original_filename = PreviewFilenameLabel()
+        self.result_filename = PreviewFilenameLabel()
+        self.preview_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.preview_splitter.setChildrenCollapsible(False)
+        self.preview_splitter.addWidget(build_preview_panel(self.result_view, self.result_filename,
+                                                          title=self.result_title))
+        self.preview_splitter.addWidget(build_preview_panel(self.original_view, self.original_filename,
+                                                          title=self.original_title))
+        self.preview_splitter.setStretchFactor(0, 1)
+        self.preview_splitter.setStretchFactor(1, 1)
+        self.preview_splitter.setSizes([1, 1])
+        preview_layout.addWidget(self.preview_splitter, 0, 0, 1, 2)
+        self.reset_button = button("", self.reset_views)
+        self.reset_button.setIcon(fit_view_icon())
+        self.reset_button.setIconSize(QSize(22, 22))
+        self.reset_button.setFixedWidth(48)
+        self.reset_button.setToolTip("重置视图 · 适合窗口")
+        self.reset_button.setAccessibleName("重置视图")
+        navigation = QGridLayout()
+        navigation.setHorizontalSpacing(0)
+        navigation.setColumnStretch(0, 1)
+        navigation.setColumnStretch(2, 1)
+        navigation.addWidget(self.reset_button, 0, 1, Qt.AlignmentFlag.AlignCenter)
+        navigation.addWidget(paging, 0, 2, Qt.AlignmentFlag.AlignRight)
+        preview_layout.addLayout(navigation, 1, 0, 1, 2)
+        preview_frame_layout.addWidget(preview_area)
+        body.addWidget(self.preview_frame, 1)
         root.addLayout(body, 1)
         self.status = QLabel("请先选择样图目录。", wordWrap=True)
         root.addWidget(self.status)
@@ -244,10 +290,35 @@ class AlgorithmAdjustmentPage(QWidget):
         root.addLayout(progress_row)
         self._refresh()
 
+    def eventFilter(self, watched, event):  # noqa: N802
+        # 滚动条出现或隐藏时，保持样图选择与参数区的可见宽度一致。
+        if watched is self.settings_viewport and event.type() == QEvent.Type.Resize:
+            self.sample_selection.setFixedWidth(event.size().width())
+        return super().eventFilter(watched, event)
+
+    def _build_sample_selection(self):
+        panel, layout = card()
+        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setSpacing(6)
+        layout.addWidget(heading("样图选择"))
+        directory_controls = QHBoxLayout()
+        self.sample_path = QLineEdit(readOnly=True)
+        self.sample_path.setAccessibleName("样图目录")
+        directory_controls.addWidget(self.sample_path, 1)
+        self.choose_button = button("浏览", self.choose_sample_directory)
+        directory_controls.addWidget(self.choose_button)
+        layout.addLayout(directory_controls)
+        self.sample_recursive = QCheckBox("遍历子目录")
+        self.sample_recursive.toggled.connect(self._sample_options_changed)
+        layout.addWidget(self.sample_recursive)
+        self.scan_button = button("扫描样图", self.scan_samples, True)
+        layout.addWidget(self.scan_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        return panel
+
     def _build_stage(self, stage):
         panel, layout = card()
         layout.setContentsMargins(8, 6, 8, 6)
-        layout.setSpacing(3)
+        layout.setSpacing(6)
         self.panels[stage] = panel
         title = QHBoxLayout()
         title.addWidget(heading(NAMES[stage]))
@@ -255,24 +326,15 @@ class AlgorithmAdjustmentPage(QWidget):
         self.step_status[stage] = QLabel(objectName="muted")
         title.addWidget(self.step_status[stage])
         layout.addLayout(title)
-        if stage != "ocr":
-            combo = NoWheelComboBox()
-            combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-            self.algorithms[stage] = combo
-            layout.addWidget(combo)
+        combo = NoWheelComboBox()
+        combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.algorithms[stage] = combo
+        layout.addWidget(combo)
         form_panel = QWidget()
         form = QFormLayout(form_panel)
         form.setContentsMargins(0, 0, 0, 0)
         form.setVerticalSpacing(3)
         self.controls[stage] = {}
-        if stage == "ocr":
-            engine = NoWheelComboBox()
-            for model_id, model in MODELS.items():
-                engine.addItem(model.name, model_id)
-            engine.setToolTip("PaddleOCR-VL-1.6 在本机逐字识别，耗时较长。")
-            engine.currentIndexChanged.connect(lambda _: self._changed("ocr"))
-            self.controls[stage]["ocr_model_id"] = engine
-            layout.addWidget(engine)
         for key, label, description, options in PARAMETERS[stage]:
             if options is None:
                 control = QCheckBox(label)
@@ -298,8 +360,7 @@ class AlgorithmAdjustmentPage(QWidget):
             control.setToolTip(description)
             self.controls[stage][key] = control
             signal.connect(lambda _, step=stage: self._changed(step))
-        if stage != "ocr":
-            self.algorithms[stage].currentIndexChanged.connect(lambda _: self._select_algorithm(stage))
+        combo.currentIndexChanged.connect(lambda _: self._select_algorithm(stage))
         toggle = button(f"{NAMES[stage]}参数", lambda checked: self._expand(stage, checked))
         toggle.setObjectName("quiet")
         toggle.setCheckable(True)
@@ -341,35 +402,46 @@ class AlgorithmAdjustmentPage(QWidget):
         self._select_algorithm(stage, changed=False)
 
     def _select_algorithm(self, stage, *, changed=True):
-        params = algorithm_parameters(stage, self.algorithms[stage].currentData())
-        targets = (stage, "ocr") if stage == "characters" else (stage,)
-        for target in targets:
-            for key, control in self.controls[target].items():
-                if key not in params:
-                    continue
-                with QSignalBlocker(control):
-                    if isinstance(control, NoWheelComboBox):
-                        control.setCurrentIndex(max(0, control.findData(params[key])))
-                    elif isinstance(control, QCheckBox):
-                        control.setChecked(params[key])
-                    else:
-                        control.setValue(params[key])
+        identity = self.algorithms[stage].currentData()
+        params = algorithm_parameters(stage, identity)
+        if stage == "cleanup" and identity:
+            white_scan = algorithm_info(stage, identity)[1] == "mohe_cleanup"
+            form = self.details[stage][1].layout()
+            for key, control in self.controls[stage].items():
+                form.setRowVisible(control, not white_scan or key in ("mode", "threshold_bias", "keep_faint"))
+        for key, control in self.controls[stage].items():
+            if key not in params:
+                continue
+            with QSignalBlocker(control):
+                if isinstance(control, NoWheelComboBox):
+                    control.setCurrentIndex(max(0, control.findData(params[key])))
+                elif isinstance(control, QCheckBox):
+                    control.setChecked(params[key])
+                else:
+                    control.setValue(params[key])
         if changed:
             self._changed(stage)
-            if self.save_panel.isVisible() and (
-                    stage == self.save_stage.currentData()
-                    or stage == "characters" and self.save_stage.currentData() == "ocr"):
+            if self.save_panel.isVisible() and stage == self.save_stage.currentData():
                 self._save_notice()
 
     def _parameters(self, stage):
         values = {}
+        identity = self.algorithms[stage].currentData()
+        white_scan = stage == "cleanup" and identity and algorithm_info(stage, identity)[1] == "mohe_cleanup"
         for key, control in self.controls[stage].items():
+            if white_scan and key not in ("image_type", "mode", "threshold_bias", "keep_faint"):
+                continue
+            if white_scan and key == "image_type":
+                values[key] = "book"
+                continue
             if isinstance(control, NoWheelComboBox):
                 values[key] = control.currentData()
             elif isinstance(control, QCheckBox):
                 values[key] = control.isChecked()
             else:
                 values[key] = control.value()
+        if stage == "ocr":
+            values["ocr_model_id"] = algorithm_info(stage, self.algorithms[stage].currentData())[1]
         return values
 
     @staticmethod
@@ -409,7 +481,7 @@ class AlgorithmAdjustmentPage(QWidget):
         record = {
             "时间": time.strftime("%Y-%m-%d %H:%M:%S"),
             "图片": str(run["source"]),
-            "步骤": NAMES.get(run["stage"], "图片载入"),
+            "步骤": "扫描样图" if run["stage"] == "scan" else NAMES.get(run["stage"], "图片载入"),
             "算法": run.get("algorithm", ""),
             "耗时秒": round(elapsed, 3),
             "缓存复用": bool(run.get("cache_hit", False)),
@@ -449,9 +521,10 @@ class AlgorithmAdjustmentPage(QWidget):
 
     def _refresh(self):
         busy = self.trial_worker is not None
+        show_progress = busy and getattr(self, "preview_loading_view", None) is None
         available = (self.sample is not None, self.cleaned is not None, bool(self.regions))
         completed = (self.cleaned is not None, self.regions is not None, self.recognized is not None)
-        waiting = ("等待样图目录", "等待抠图", "等待分字")
+        waiting = ("等待样图", "等待抠图", "等待分字")
         for stage, allowed, done, wait in zip(STAGES, available, completed, waiting):
             self.run_buttons[stage].setEnabled(allowed and not busy)
             self.step_status[stage].setText(
@@ -462,89 +535,99 @@ class AlgorithmAdjustmentPage(QWidget):
         for combo in self.algorithms.values():
             combo.setEnabled(not busy)
         self.choose_button.setEnabled(not busy)
-        self.recursive_samples.setEnabled(not busy)
+        self.sample_recursive.setEnabled(not busy)
+        self.scan_button.setEnabled(not busy and self.sample_directory is not None)
         for save_button in self.save_buttons.values():
             save_button.setEnabled(not busy)
         self.save_panel.setEnabled(not busy)
         self.reset_button.setEnabled(self.sample is not None)
+        total = len(self.sample_files)
+        current = self.sample_index + 1
+        self.sample_page_label.setText(f"{current} / {total}")
+        with QSignalBlocker(self.sample_jump):
+            self.sample_jump.setRange(1, max(1, total))
+            self.sample_jump.setValue(max(1, current))
+            self.sample_jump.setEnabled(not busy and total > 1)
         self.previous_sample_button.setEnabled(not busy and self.sample_index > 0)
         self.next_sample_button.setEnabled(
-            not busy and 0 <= self.sample_index < len(self.sample_files) - 1)
-        self.progress.setVisible(busy)
-        self.cancel_button.setVisible(busy)
-        self.result_title.setText("处理效果 · " + ("识别结果" if completed[2] else "单字边界" if completed[1]
-                                                    else "去背景结果" if completed[0] else "暂无结果"))
+            not busy and 0 <= self.sample_index < total - 1)
+        self.progress.setVisible(show_progress)
+        self.cancel_button.setVisible(show_progress)
+        sample_name = self.sample.name if self.sample else ""
+        self.original_filename.set_filename(sample_name)
+        self.result_filename.set_filename(sample_name if self.cleaned else "")
+        self.result_title.setToolTip("识别结果" if completed[2] else "单字边界" if completed[1]
+                                     else "去背景结果" if completed[0] else "暂无结果")
 
     def choose_sample_directory(self):
         if self.trial_worker:
             return
-        dialog = QFileDialog(self)
-        dialog.setOption(QFileDialog.Option.DontUseNativeDialog, True)
-        dialog.setWindowTitle("选择样图目录")
-        dialog.setFileMode(QFileDialog.FileMode.Directory)
-        dialog.setOption(QFileDialog.Option.ShowDirsOnly, True)
-        dialog.setLabelText(QFileDialog.DialogLabel.Accept, "选择目录")
-        dialog.setLabelText(QFileDialog.DialogLabel.Reject, "取消")
-        dialog.setLabelText(QFileDialog.DialogLabel.LookIn, "目录")
-        if dialog.exec() and dialog.selectedFiles():
-            self.set_sample_directory(Path(dialog.selectedFiles()[0]))
-
-    def _sample_scope_changed(self, checked):
-        if self.trial_worker or self.sample_directory is None:
-            return
-        self._refresh_sample_files(keep_current=True)
-
-    def _refresh_sample_files(self, keep_current=False):
-        directory = self.sample_directory
-        if directory is None or not directory.is_dir():
-            self.sample_files = []
-            self.sample_index = -1
-            return
-        current = self.sample
-        iterator = directory.rglob("*") if self.recursive_samples.isChecked() else directory.iterdir()
-        self.sample_files = sorted(
-            (path for path in iterator if path.is_file() and path.suffix.casefold() in SUFFIXES),
-            key=lambda path: (str(path.relative_to(directory)).casefold(), str(path)),
-        )
-        if not self.sample_files:
-            self.sample_index = -1
-            self._clear_sample_preview("样图目录中没有可读取的图片。")
-            return
-        if keep_current and current is not None:
-            try:
-                index = self.sample_files.index(current)
-            except ValueError:
-                index = 0
-        else:
-            index = 0
-        self.load_sample(self.sample_files[index], index=index)
+        directory = choose_directory(self, "选择样图目录", self.sample_directory)
+        if directory:
+            self.set_sample_directory(directory)
 
     def set_sample_directory(self, directory):
         if self.trial_worker:
             return
         directory = Path(directory)
-        if not directory.is_dir():
-            self._clear_sample_preview("所选路径不是有效目录。")
+        if directory == self.sample_directory:
             return
         self.sample_directory = directory
-        self.sample_path_label.setText(str(directory))
-        self.sample_path_label.setToolTip(str(directory))
-        self._refresh_sample_files()
+        self._update_sample_path()
+        self._sample_options_changed()
+
+    def _update_sample_path(self):
+        text = str(self.sample_directory) if self.sample_directory is not None else ""
+        self.sample_path.setText(text)
+        self.sample_path.setToolTip(text)
+        self.sample_path.setCursorPosition(0)
+
+    def _sample_options_changed(self):
+        self._clear_sample_preview("请点击「扫描样图」。" if self.sample_directory is not None
+                                   else "请先选择样图目录。")
+
+    def scan_samples(self):
+        directory = self.sample_directory
+        if directory is None or self.trial_worker:
+            return
+        recursive = self.sample_recursive.isChecked()
+        self._clear_sample_preview("正在扫描样图……")
+
+        def job(task):
+            if not directory.is_dir():
+                raise ValueError("所选路径不是有效目录。")
+            iterator = directory.rglob("*") if recursive else directory.iterdir()
+            files = []
+            for path in iterator:
+                if task.isInterruptionRequested():
+                    return {"cancelled": True}
+                if path.suffix.casefold() in SUFFIXES and path.is_file():
+                    files.append(path)
+            return sorted(files, key=lambda path: (str(path.relative_to(directory)).casefold(), str(path)))
+
+        self._start("scan", job, source=directory)
 
     def _clear_sample_preview(self, message):
+        self.pending_high_res.clear()
+        self.high_res_timer.stop()
+        self._clear_stage_cache()
         self._invalidate("cleanup")
         self.original_view.clear_image()
         self.sample = None
+        self.sample_files = []
         self.sample_index = -1
         self.dirty.clear()
         self.status.setText(message)
         self._refresh()
 
     def _navigate_sample(self, offset):
-        if self.trial_worker or not self.sample_files:
-            return
-        index = self.sample_index + offset
-        if 0 <= index < len(self.sample_files):
+        self._go_to_sample(self.sample_index + offset)
+
+    def _jump_to_sample(self):
+        self._go_to_sample(self.sample_jump.value() - 1)
+
+    def _go_to_sample(self, index):
+        if not self.trial_worker and index != self.sample_index and 0 <= index < len(self.sample_files):
             self.load_sample(self.sample_files[index], index=index)
 
     def load_sample(self, path, *, index=None):
@@ -557,8 +640,7 @@ class AlgorithmAdjustmentPage(QWidget):
             self.sample_directory = path.parent
             self.sample_files = [path]
             self.sample_index = 0
-            self.sample_path_label.setText(str(path.parent))
-            self.sample_path_label.setToolTip(str(path.parent))
+            self._update_sample_path()
         else:
             self.sample_index = index
         self._invalidate("cleanup")
@@ -570,7 +652,7 @@ class AlgorithmAdjustmentPage(QWidget):
             task.report(5, "正在读取样图")
             return path, load_preview(path)
 
-        self._start("sample", job, source=path, algorithm_name="图片载入")
+        self._start("sample", job, source=path, algorithm_name="图片载入", preview_view=self.original_view)
 
     def run(self, stage):
         if (self.trial_worker or not self.sample or (stage != "cleanup" and not self.cleaned)
@@ -579,7 +661,7 @@ class AlgorithmAdjustmentPage(QWidget):
 
         source = Path(self.sample)
         params = self._parameters(stage)
-        algorithm_id = self.algorithms[stage].currentData() if stage != "ocr" else None
+        algorithm_id = self.algorithms[stage].currentData()
         algorithm_name = (algorithm_info(stage, algorithm_id)[0]
                           if algorithm_id else model_info(params.get("ocr_model_id", DEFAULT_MODEL)).name)
         cache_values = {"algorithm": algorithm_id, **params}
@@ -600,7 +682,8 @@ class AlgorithmAdjustmentPage(QWidget):
                 return deepcopy(cached["result"])
 
             self._start(stage, cached_job, source=source, algorithm_name=algorithm_name,
-                        parameters=params, cache_key=cache_key, cache_hit=True)
+                        parameters=params, cache_key=cache_key, cache_hit=True,
+                        preview_view=self.result_view if stage == "cleanup" else None)
             return
 
         self._invalidate(stage)
@@ -616,6 +699,8 @@ class AlgorithmAdjustmentPage(QWidget):
                     source, output, params["image_type"], params["mode"], params["keep_faint"],
                     params=params, generate_preview=False, output_format="png", progress_callback=task.report)
                 cleaned = output / result["enhanced"]
+                task.report(100, "正在读取处理效果预览")
+                task.preview_started.emit()
                 return cleaned, load_preview(cleaned, alpha=True)
         else:
             path = self.cleaned
@@ -624,6 +709,7 @@ class AlgorithmAdjustmentPage(QWidget):
 
             def job(task):
                 task.report(2, "正在读取去背景样图")
+                task_checkpoint("开始读取去背景样图", 初始化图=path)
                 with read_text_image(path) as image:
                     if stage == "characters":
                         task.report(15, "正在划分单字")
@@ -636,7 +722,7 @@ class AlgorithmAdjustmentPage(QWidget):
                     parameters=params, cache_key=cache_key)
 
     def _start(self, stage, job, *, source=None, algorithm_name="", parameters=None,
-               cache_key=None, cache_hit=False):
+               cache_key=None, cache_hit=False, preview_view=None):
         self.save_panel.hide()
         self.active = stage
         self.active_run = {
@@ -648,31 +734,57 @@ class AlgorithmAdjustmentPage(QWidget):
             "cache_key": cache_key,
             "cache_hit": cache_hit,
         }
-        worker = self.trial_worker = CharacterTask(job, self)
+        diagnostic = DiagnosticRun("算法调整", NAMES[stage], 图片=source, 算法=algorithm_name,
+                                   缓存复用=cache_hit) if stage in ("characters", "ocr") else None
+        if diagnostic:
+            diagnostic.mark("界面启动任务")
+        worker = self.trial_worker = AlgorithmTrialTask(job, self, diagnostic=diagnostic)
         worker.progress.connect(self._progress)
+        worker.preview_started.connect(self._begin_result_preview)
         worker.completed.connect(self._completed)
         worker.failed.connect(self._failed)
         worker.finished.connect(self._finished)
         worker.finished.connect(worker.deleteLater)
+        self.progress.setRange(0, 0 if stage == "scan" else 100)
         self.progress.setValue(0)
         self.cancel_button.setEnabled(True)
-        self.status.setText("正在读取样图……" if stage == "sample" else f"正在执行「{ACTIONS[stage]}」……")
+        if stage == "scan":
+            self.status.setText("正在扫描样图……")
+        elif stage == "sample":
+            self.status.setText("正在读取样图……")
+        else:
+            self.status.setText(f"正在执行「{ACTIONS[stage]}」……")
+        self.preview_loading_view = preview_view
+        if preview_view is not None:
+            preview_view.set_loading(True)
         self._refresh()
         worker.start()
+
+    def _begin_result_preview(self):
+        self.preview_loading_view = self.result_view
+        self.result_view.set_loading(True)
+        self._refresh()
 
     def _progress(self, value, message):
         self.progress.setValue(value)
         self.status.setText(message)
 
     def _completed(self, result):
-        if self.trial_worker.isInterruptionRequested():
+        diagnostic = self.trial_worker.diagnostic
+        if diagnostic:
+            diagnostic.mark("界面收到后台结果")
+        if self.trial_worker.isInterruptionRequested() or (isinstance(result, dict) and result.get("cancelled")):
             elapsed = self._write_timing_log("已取消执行")
             self.status.setText(f"已取消执行，已耗时 {elapsed:.2f} 秒。")
             return
         stage = self.active
         run = self.active_run
         elapsed = self._write_timing_log("完成")
-        if stage in ("sample", "cleanup"):
+        if stage == "scan":
+            self.sample_files = result
+            if not result:
+                self.status.setText("样图目录中没有可读取的图片。")
+        elif stage in ("sample", "cleanup"):
             path, (image, size, dpi) = result
             view = self.original_view if stage == "sample" else self.result_view
             zoom, pan = self.original_view.zoom, QPointF(self.original_view.pan)
@@ -699,7 +811,9 @@ class AlgorithmAdjustmentPage(QWidget):
             self.regions = result
             if run and run.get("cache_key") and not run.get("cache_hit"):
                 self.stage_cache["characters"][run["cache_key"]] = {"result": deepcopy(result)}
+            diagnostic.mark("开始更新分字字框", 字框数=len(result))
             self.result_view.show_regions(result)
+            diagnostic.mark("分字字框已提交绘制")
             self.status.setText(f"已划分 {len(result)} 个字，可以识别文字。" if result
                                 else "未找到单字，请调整分字参数后重试。")
             self.status.setText(f"{self.status.text()} 耗时 {elapsed:.2f} 秒。")
@@ -715,6 +829,8 @@ class AlgorithmAdjustmentPage(QWidget):
         self.dirty.discard(stage)
 
     def _failed(self, error):
+        if self.trial_worker.diagnostic:
+            self.trial_worker.diagnostic.mark("界面收到后台错误", 错误=error)
         elapsed = self._write_timing_log("失败", str(error))
         status = (f"已取消执行，已耗时 {elapsed:.2f} 秒。"
                   if self.trial_worker.isInterruptionRequested()
@@ -722,11 +838,19 @@ class AlgorithmAdjustmentPage(QWidget):
         self.status.setText(status)
 
     def _finished(self):
+        stage = self.active
+        if self.preview_loading_view is not None:
+            self.preview_loading_view.set_loading(False)
+            self.preview_loading_view = None
         self.trial_worker = None
         self.active = None
-        self._refresh()
         if self.leave_callback:
+            self._refresh()
             self.leave_callback()
+        elif stage == "scan" and self.sample_files:
+            self.load_sample(self.sample_files[0], index=0)
+        else:
+            self._refresh()
 
     def cancel(self):
         if self.trial_worker:
@@ -738,9 +862,9 @@ class AlgorithmAdjustmentPage(QWidget):
         if not self.sample:
             return
         scale = min(view.fit_scale() for view in self.views if not view.pixmap.isNull())
-        with QSignalBlocker(self.original_view):
-            self.original_view.reset_view(scale)
-        self.result_view.set_view_state(self.original_view.zoom, self.original_view.pan)
+        for view in self.views:
+            with QSignalBlocker(view):
+                view.reset_view(scale)
         self._queue_high_res()
 
     def _queue_high_res(self):
@@ -785,8 +909,9 @@ class AlgorithmAdjustmentPage(QWidget):
         self.sample_directory = None
         self.sample_files = []
         self.sample_index = -1
-        self.sample_path_label.setText("未选择样图目录")
-        self.sample_path_label.setToolTip("样图目录")
+        self._update_sample_path()
+        with QSignalBlocker(self.sample_recursive):
+            self.sample_recursive.setChecked(False)
         self.dirty.clear()
         self.save_panel.hide()
         if self.temporary:
@@ -843,7 +968,7 @@ class AlgorithmAdjustmentPage(QWidget):
 
     def _save_notice(self):
         stage = self.save_stage.currentData()
-        target_stage = "characters" if stage == "ocr" else stage
+        target_stage = stage
         identity = self.algorithms[target_stage].currentData()
         if not identity:
             self.save_notice.setText("请先打开算法调整页面并选择对应算法。")
@@ -857,7 +982,7 @@ class AlgorithmAdjustmentPage(QWidget):
                 action = "保存后可能需要重新执行单字提取。"
             else:
                 action = "保存后可能需要重新执行文字识别。"
-            self.save_notice.setText(f"「{name}」使用中的字库 {'、'.join(users)}。{action}")
+            self.save_notice.setText(f"「{name}」使用中的字库 {'、'.join(users)}。{action}已建字库会保留原参数，可在字库设置中载入新参数。")
         else:
             label = NAMES[stage]
             self.save_notice.setText(f"目前没有字库使用「{name}」的{label}设置。")
@@ -866,18 +991,13 @@ class AlgorithmAdjustmentPage(QWidget):
         if self.trial_worker:
             return
         stage = self.save_stage.currentData()
-        target_stage = "characters" if stage == "ocr" else stage
+        target_stage = stage
         identity = self.algorithms[target_stage].currentData()
         if not identity:
             self.save_notice.setText("请先打开算法调整页面并选择对应算法。")
             return
         params = {**algorithm_parameters(target_stage, identity)}
-        if stage == "ocr":
-            params.update(self._parameters("ocr"))
-        else:
-            params.update(self._parameters(stage))
-        if stage == "characters":
-            params.update(self._parameters("ocr"))
+        params.update(self._parameters(stage))
         try:
             if copy:
                 identity = register_algorithm(target_stage, self.copy_name.text(), identity, params)

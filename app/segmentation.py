@@ -15,6 +15,7 @@ from PIL import ImageChops, ImageDraw
 
 from .exporting import export_image, normalize_format
 from .character_cache import CLEANUP_CACHE, CleanupDecision
+from .polygon_spacing import fit_with_spacing
 
 
 @dataclass
@@ -34,6 +35,7 @@ class CharacterRegion:
     boundary_mode: str = "rectangle"
     polygon: list | None = None
     boundary_edited: bool = False
+    ocr_pending: bool = False
 
     @property
     def area(self) -> int:
@@ -334,10 +336,23 @@ def _separate_region(region: CharacterRegion, labels: np.ndarray,
     if not np.any(foreign):
         return
     region.needs_review = True
-    points = _fit_separating_polygon(assigned == index, foreign)
-    if points:
-        region.boundary_mode = "polygon"
-        region.polygon = [(region.x + px, region.y + py) for px, py in points]
+    target = assigned == index
+    points = _fit_separating_polygon(target, foreign)
+    if points is None:
+        return
+    # 已在原多边形内的未归属墨点可能是细笔或淡墨，移动边界时一并保护。
+    unassigned = (area != 0) & (assigned < 0)
+    if np.any(unassigned):
+        height, width = area.shape
+        with _polygon_mask((width, height), [points], (0, 0)) as mask:
+            target |= unassigned & (np.asarray(mask) > 0)
+    spaced = fit_with_spacing(labels, (x, y, area.shape[1], area.shape[0]),
+                              target, _fit_separating_polygon)
+    if spaced is not None:
+        (x, y, region.width, region.height), points = spaced
+        region.x, region.y = x + offset[0], y + offset[1]
+    region.boundary_mode = "polygon"
+    region.polygon = [(region.x + px, region.y + py) for px, py in points]
 
 
 def _repair_long_page_crossings(binary: np.ndarray,
@@ -767,6 +782,8 @@ def recognize_regions(image: Image.Image, regions: list[CharacterRegion], min_sc
     变换仅施加于临时识别裁切图。
     """
     from .ocr import get_recognizer, is_single_cjk, prepare_character, MODEL_NAME
+    from .diagnostics import task_checkpoint
+    from time import perf_counter
 
     if not regions:
         return True
@@ -775,28 +792,42 @@ def recognize_regions(image: Image.Image, regions: list[CharacterRegion], min_sc
         if progress_callback:
             progress_callback(value, message)
 
+    setup_started = perf_counter()
+    task_checkpoint("准备文字识别模型", 模型=model_name or MODEL_NAME, 字框数=len(regions))
     if engine is None:
         engine = get_recognizer(lambda value, message: progress(int(value * 0.18), message))
     model_name = model_name or MODEL_NAME
+    task_checkpoint("文字识别模型就绪", 模型=model_name,
+                    准备耗时秒=round(perf_counter() - setup_started, 3),
+                    批大小=engine.batch_size, 推理线程数=getattr(engine, "inference_threads", None))
 
     def run_pass(indices, mode, start, span):
         found = {}
+        crop_seconds = recognize_seconds = 0.0
+        task_checkpoint("开始识别轮次", 模型=model_name, 裁图方式=mode, 字框数=len(indices))
         for offset in range(0, len(indices), engine.batch_size):
             selected = indices[offset:offset + engine.batch_size]
             images, owners = [], []
+            started = perf_counter()
             for index in selected:
                 candidate = prepare_character(image, regions[index], mode)
                 if candidate is not None:
                     images.append(candidate)
                     owners.append(index)
+            crop_seconds += perf_counter() - started
             if images:
+                started = perf_counter()
                 predictions = engine.recognize(images)
+                recognize_seconds += perf_counter() - started
                 if len(predictions) != len(owners):
                     raise RuntimeError("文字识别引擎返回的结果数量不正确")
                 found.update(zip(owners, predictions))
             done = min(offset + engine.batch_size, len(indices))
             progress(start + int(span * done / max(1, len(indices))),
                      f"{model_name}：{'识别' if mode == 'square' else '复核'} {done}/{len(indices)} 个文字")
+        task_checkpoint("识别轮次完成", 模型=model_name, 裁图方式=mode, 字框数=len(indices),
+                        已送入识别字数=len(found), 裁图耗时秒=round(crop_seconds, 3),
+                        引擎耗时秒=round(recognize_seconds, 3))
         return found
 
     best = run_pass(list(range(len(regions))), "square", 18, 48 if retry_low_confidence else 82)
@@ -861,7 +892,7 @@ def safe_label(label: str, fallback: str = "未识别") -> str:
 CHARACTER_CROP_VERSION = 5
 # 需要重新生成候选字框时递增分割版本。
 # 边界格式变化时，旧校对记录的文字可能仍有效，因此分割版本独立于像素缓存版本。
-SEGMENTATION_VERSION = 5
+SEGMENTATION_VERSION = 7
 
 
 def effective_character_image(image: Image.Image) -> tuple[Image.Image, bool]:
