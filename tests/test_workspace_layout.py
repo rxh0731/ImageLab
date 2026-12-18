@@ -19,9 +19,10 @@ from PySide6.QtWidgets import (QApplication, QAbstractScrollArea, QComboBox, QDi
 
 from app import desktop, library_project, library_ui
 from app.baseline_v1 import segmentation as baseline_segmentation
-from app.character_project import fingerprint, load_record, save_record
+from app.character_project import fingerprint, load_record, save_record, sync_exports
 from app.library_project import ALGORITHMS, LibraryProject, algorithm_parameters
 from app.segmentation import CharacterRegion
+from app.widgets import PageJumpSpinBox
 
 
 class WorkspaceLayoutTests(unittest.TestCase):
@@ -40,6 +41,7 @@ class WorkspaceLayoutTests(unittest.TestCase):
         patch.object(desktop, "PREVIEW_CACHE", self.root / "cache").start()
         patch.object(desktop, "TEMPLATES", self.root / "templates").start()
         self.window = desktop.MainWindow()
+        self.window.project_home.libraries = self.root / "字库"
         self.addCleanup(self.window.close)
         self.workspace = self.window.character_workspace
         self.workspace.output_root = self.root / "characters"
@@ -63,18 +65,30 @@ class WorkspaceLayoutTests(unittest.TestCase):
         self.workspace._show_page(Image.open(self.workspace.files[0]).convert("RGBA"), self.records[0], 0)
         self.workspace.refresh_navigation()
 
+    def test_all_page_jump_controls_share_the_cleanup_style(self):
+        controls = (self.window.jump_spin, self.workspace.jump_spin,
+                    self.window.algorithm_adjustment.sample_jump)
+        for control in controls:
+            with self.subTest(control=control):
+                self.assertIsInstance(control, PageJumpSpinBox)
+                self.assertEqual(control.size().toTuple(), (106, 36))
+                self.assertEqual(control.property("pageJump"), True)
+                self.assertIn("::up-button", control.styleSheet())
+                self.assertIn("::down-button", control.styleSheet())
+
     def wait(self):
         started = time.monotonic()
         while self.workspace.busy():
             self.app.processEvents()
             QTest.qWait(5)
-            if time.monotonic() - started > 15:
+            if self.workspace.busy() and time.monotonic() - started > 15:
                 self.fail("Character task did not finish")
         self.app.processEvents()
 
     def tearDown(self):
         self.workspace.pending_table.commit_editor()
         self.workspace._review_drafts.clear()
+        self.workspace.page_dirty = False
 
     def test_qt_default_input_menu_and_dialog_buttons_are_chinese(self):
         translator = desktop.install_qt_chinese(self.app)
@@ -107,6 +121,8 @@ class WorkspaceLayoutTests(unittest.TestCase):
         self.window.resize(1280, 720)
         self.window.show()
         self.window.show_library_home()
+        if home._statistics_task:
+            self.assertTrue(home._statistics_task.wait(5000))
         self.app.processEvents()
         table = home.table
         self.assertEqual([table.horizontalHeaderItem(col).text() for col in range(table.columnCount())],
@@ -120,7 +136,7 @@ class WorkspaceLayoutTests(unittest.TestCase):
         self.assertFalse({"字库项目", "字库添加", "处理方案", "返回首页"} & buttons)
         self.assertFalse(table.horizontalScrollBar().isVisible())
         cards = [control.parentWidget() for control in
-                 (home.stage_buttons[2], home.duplicate_button, home.stage_buttons[3])]
+                 (home.stage_buttons[2], home.duplicate_button, home.stage_buttons[4])]
         self.assertEqual([frame.objectName() for frame in cards], ["libraryCard"] * 3)
         self.assertEqual(len({frame.y() for frame in cards}), 1)
         self.assertLess(cards[0].x(), cards[1].x())
@@ -880,7 +896,7 @@ class WorkspaceLayoutTests(unittest.TestCase):
             regions[0].label = "法"
             regions[0].status = "已确认"
 
-        with patch.object(baseline_segmentation, "recognize_regions", side_effect=recognize) as ocr:
+        with patch("app.ocr_pipeline.recognize_regions", side_effect=recognize) as ocr:
             page.run_buttons["cleanup"].click()
             self.assertEqual(availability(), [False, False, False])
             wait_for_stage()
@@ -959,7 +975,7 @@ class WorkspaceLayoutTests(unittest.TestCase):
                 initial_windows,
             )
 
-    def open_character_library(self):
+    def open_character_library(self, stage="ocr"):
         bindings = {stage: {"algorithm": identity, "template": name,
                             "params": algorithm_parameters(stage, identity)}
                     for stage, entries in ALGORITHMS.items()
@@ -977,17 +993,158 @@ class WorkspaceLayoutTests(unittest.TestCase):
         self.assertTrue(self.workspace.loading_preview._loading_timer.isActive())
         self.assertFalse(self.workspace.bars_widget.isVisible())
         self.wait()
+        if stage == "ocr":
+            self.workspace.set_workflow_stage("ocr")
         return project
 
-    def fake_character_recognition(self, image, regions, threshold, report, model_id, recognize):
+    def save_library_test_record(self, project, record):
+        """为识别工作区准备已经提取保存的单字。"""
+        with Image.open(record["source"]).convert("RGBA") as image:
+            sync_exports(image, record, project.characters, project.character_parameters())
+        save_record(project.characters, record)
+
+    def show_library_test_record(self, record):
+        """载入已保存的测试字形，使用独立识别界面验证审核交互。"""
+        self.save_library_test_record(self.workspace.library, record)
+        self.workspace._show_page(Image.open(self.workspace.files[0]).convert("RGBA"), record, 0)
+
+    def fake_character_recognition(self, image, regions, threshold, report, model_id=None, **_options):
         for index, region in enumerate(regions):
             region.label = "法" if index else "字"
             region.recognition_score = .30 if index else .92
             region.status = "待校对" if index else "已确认"
             region.ocr_pending = False
 
+    def test_extraction_preview_actions_share_a_centered_bottom_row(self):
+        self.open_character_library("extract")
+        panel = self.workspace.panel
+        for width, height in ((1280, 720), (1920, 1009), (1280, 720)):
+            with self.subTest(width=width, height=height):
+                self.window.resize(width, height)
+                self.app.processEvents()
+                preview = panel.preview.geometry()
+                fit = panel.review_fit_button.geometry()
+                navigation = self.workspace.nav_widget.geometry()
+                buttons = (panel.merge_button, panel.split_button,
+                           panel.delete_button, panel.add_button)
+                self.assertEqual(self.window.size().toTuple(), (width, height))
+                self.assertTrue(self.workspace.file_label.isHidden())
+                self.assertEqual(panel.preview_frame.objectName(), "panel")
+                self.assertTrue(panel.preview_frame.isAncestorOf(panel.preview))
+                self.assertTrue(self.workspace.project_actions.isAncestorOf(self.workspace.analyze_button))
+                self.assertTrue(self.workspace.project_actions.isAncestorOf(self.workspace.batch_button))
+                self.assertFalse(self.workspace.library_actions.isVisible())
+                self.assertAlmostEqual(fit.center().x(), preview.center().x(), delta=1)
+                self.assertEqual(navigation.right(), preview.right())
+                self.assertLess(fit.right(), navigation.left())
+                centers = [fit.center().y(), navigation.center().y()]
+                for button in buttons:
+                    self.assertTrue(button.isVisible())
+                    self.assertGreater(button.geometry().top(), preview.bottom())
+                    self.assertLess(button.geometry().right(), fit.left())
+                    centers.append(button.geometry().center().y())
+                self.assertEqual(buttons[0].geometry().left(), preview.left())
+                save = self.workspace.export_button
+                self.assertTrue(save.isVisible())
+                self.assertTrue(panel.preview_frame.isAncestorOf(save))
+                self.assertGreaterEqual(save.geometry().left() - panel.add_button.geometry().right(), 18)
+                self.assertLess(save.geometry().right(), fit.left())
+                centers.append(save.geometry().center().y())
+                self.assertLessEqual(max(centers) - min(centers), 1)
+
+    def test_extraction_state_filter_combines_search_and_navigation(self):
+        project = self.open_character_library("extract")
+        workspace = self.workspace
+        for row, source in enumerate(workspace.files):
+            record = {**workspace.record, "source": str(source.resolve()), "fingerprint": fingerprint(source),
+                      "analyzed": True,
+                      "regions": [asdict(CharacterRegion(15, 15, 30, 50, segmentation_reviewed=bool(row)))],
+                      "exports": {}}
+            self.save_library_test_record(project, record)
+            workspace.records[record["source"]] = record
+        workspace.load_page(0)
+        self.wait()
+        selector = workspace.project_file_filter
+        selector.setCurrentIndex(selector.findData("已审核"))
+        self.assertTrue(workspace.project_files.item(0).isHidden())
+        self.assertFalse(workspace.project_files.item(1).isHidden())
+        self.assertEqual(workspace._eligible(), [1])
+        workspace.next_button.click()
+        self.wait()
+        self.assertEqual(workspace.current_index, 1)
+        self.assertTrue(workspace.export_button.isVisible())
+        self.assertTrue(workspace.panel.preview_frame.isAncestorOf(workspace.export_button))
+        workspace.project_file_search.setText("001")
+        self.assertEqual(workspace._eligible(), [])
+        workspace.project_file_search.clear()
+        self.assertEqual(workspace._eligible(), [1])
+        selector.setCurrentIndex(selector.findData("待审核"))
+        self.assertEqual(workspace._eligible(), [0])
+        selector.setCurrentIndex(selector.findData("待提取"))
+        self.assertEqual(workspace._eligible(), [])
+        workspace.panel.add_button.click()
+        selector.setCurrentIndex(selector.findData("未保存"))
+        self.assertEqual(workspace._eligible(), [1])
+        state = workspace.capture_position()
+        self.assertEqual(state["file_filter"], "未保存")
+
+    def test_library_reading_order_is_saved_in_specification(self):
+        project = self.open_character_library("extract")
+        self.assertNotIn("reading_order", project.spec)
+        project.data["bindings"]["characters"]["params"]["reading_order"] = "horizontal_lr"
+        legacy = library_ui.CreateLibraryDialog(self.window, project)
+        self.addCleanup(legacy.close)
+        self.assertEqual(legacy.reading_order.currentData(), "horizontal_lr")
+        legacy.reading_order.setCurrentIndex(legacy.reading_order.findData("vertical_rl"))
+        legacy.validate()
+        restored = LibraryProject(project.directory)
+        self.assertEqual(restored.spec["reading_order"], "vertical_rl")
+        self.assertEqual(restored.character_parameters()["reading_order"], "vertical_rl")
+        self.assertEqual(restored.page_binding("characters")["params"]["reading_order"], "vertical_rl")
+        self.assertFalse(any(label.text() == "阅读顺序" for label in self.workspace.project_actions.findChildren(QLabel)))
+        embedded = library_ui.CreateLibraryDialog(self.window, restored, embedded=True)
+        self.addCleanup(embedded.close)
+        self.assertEqual(embedded.reading_order.currentData(), "vertical_rl")
+        self.assertFalse(embedded.reading_order.isEnabled())
+
+    def test_single_and_batch_extraction_use_library_specification_order(self):
+        project = self.open_character_library("extract")
+        project.data["spec"]["reading_order"] = "horizontal_lr"
+        workspace = self.workspace
+        with patch("app.character_project.segment_page_regions",
+                   side_effect=lambda *_: [CharacterRegion(15, 15, 30, 50)]), patch.object(
+                       project, "extract_page", wraps=project.extract_page) as extract:
+            workspace.analyze_button.click()
+            self.wait()
+            self.assertEqual(workspace.record["reading_order"], "horizontal_lr")
+            workspace.export_button.click()
+            self.wait()
+            workspace._start_library_batch(True)
+            self.wait()
+        self.assertEqual(extract.call_count, 3)
+        for call in extract.call_args_list:
+            self.assertEqual(call.args[1], "horizontal_lr")
+            self.assertEqual(call.args[4]["params"]["reading_order"], "horizontal_lr")
+        for source in workspace.files:
+            saved = load_record(project.characters, source)
+            self.assertEqual(saved["reading_order"], "horizontal_lr")
+            self.assertNotIn("characters", project.extraction_updates(saved))
+
+    def test_ocr_preview_keeps_its_filename_and_top_fit_button(self):
+        self.open_character_library("extract")
+        self.workspace.set_workflow_stage("ocr")
+        with Image.open(self.workspace.files[0]) as image:
+            self.workspace._show_page(image.convert("RGBA"), self.workspace.record, 0)
+        self.app.processEvents()
+        panel = self.workspace.panel
+        self.assertTrue(self.workspace.file_label.isVisible())
+        self.assertLess(panel.review_fit_button.geometry().bottom(), panel.preview.geometry().top())
+        self.assertGreater(self.workspace.nav_widget.geometry().top(), panel.preview.geometry().bottom())
+
     def test_dense_library_ocr_result_refreshes_without_a_legacy_thumbnail_list(self):
-        self.open_character_library()
+        self.window.resize(1280, 720)
+        self.window.show()
+        self.open_character_library(stage="extract")
         workspace = self.workspace
         regions = [CharacterRegion(3 + col * 12, 3 + row * 16, 8, 12, label="桓",
                                    status="已确认", recognition_score=.95)
@@ -1005,14 +1162,19 @@ class WorkspaceLayoutTests(unittest.TestCase):
         self.assertEqual(table.item(0, 0).text(), "1.1")
         last = table.rowCount() - 1
         self.assertEqual(table.item(last, 0).text(), "44.54")
-        self.assertFalse(table.item(last, 1).icon().isNull())
+        panel._load_result_thumbnails()
+        self.assertFalse(table.item(0, 1).icon().isNull())
+        self.assertTrue(table.item(last, 1).icon().isNull())
         panel._preview_region_selected(last)
         self.assertEqual(panel.preview.selected, last)
+        self.app.processEvents()
+        panel._load_result_thumbnails()
+        self.assertFalse(table.item(last, 1).icon().isNull())
         panel.delete_selected()
         self.assertEqual(table.rowCount(), 2375)
         panel.undo_review()
         self.assertEqual(table.rowCount(), 2376)
-        self.assertEqual(table.cellWidget(last, 2).text(), "桓")
+        self.assertEqual(table.item(last, 2).text(), "2376")
         self.app.processEvents()
         workspace.page_dirty = False
 
@@ -1024,7 +1186,7 @@ class WorkspaceLayoutTests(unittest.TestCase):
                                    recognition_score=.25 if i == 3 else .95,
                                    ocr_pending=i == 1) for i in range(12)]
         record = {**workspace.record, "analyzed": True, "regions": [asdict(region) for region in regions]}
-        save_record(project.characters, record)
+        self.save_library_test_record(project, record)
         workspace.load_page(0)
         self.wait()
         panel = workspace.panel
@@ -1040,9 +1202,9 @@ class WorkspaceLayoutTests(unittest.TestCase):
 
         editors[0].setFocus()
         editors[0].selectAll()
-        QTest.keyClicks(editors[0], "A")
+        editors[0].setText("法")
         tab_to(2)
-        self.assertEqual(panel.regions[0].label, "A")
+        self.assertEqual(panel.regions[0].label, "法")
         tab_to(3)
         tab_to(2, Qt.KeyboardModifier.ShiftModifier)
 
@@ -1054,13 +1216,173 @@ class WorkspaceLayoutTests(unittest.TestCase):
         self.assertTrue(table.viewport().rect().contains(table.visualItemRect(table.item(11, 0)).center()))
         tab_to(0)
 
-    def test_clicking_result_centers_glyph_without_changing_zoom_or_multiselect_pan(self):
+    def test_page_review_confirms_unchanged_text_and_survives_reload(self):
+        project = self.open_character_library()
+        workspace = self.workspace
+        regions = [CharacterRegion(15, 15 + row * 70, 30, 50, label=label,
+                                   status="已确认", recognition_score=.99)
+                   for row, label in enumerate(("語", "者"))]
+        record = {**workspace.record, "analyzed": True, "regions": [asdict(r) for r in regions]}
+        self.show_library_test_record(record)
+        panel = workspace.panel
+        editor = panel.result_table.cellWidget(0, 2)
+        editor.editingFinished.emit()
+        panel.result_table.setCurrentCell(1, 0)
+        self.assertFalse(workspace.page_dirty)
+        self.assertFalse(any(r.manually_reviewed for r in panel.regions))
+        panel.confirm_page_button.click()
+        self.assertTrue(all(r.manually_reviewed for r in panel.regions))
+        self.assertEqual(panel.review_summary.text(), "已审核 2 / 2")
+        self.assertTrue(workspace.page_dirty)
+        workspace.export_button.click()
+        self.wait()
+        saved = load_record(project.characters, workspace.files[0])
+        self.assertTrue(all(r["manually_reviewed"] for r in saved["regions"]))
+        workspace.load_page(0)
+        self.wait()
+        self.assertEqual(workspace.panel.review_summary.text(), "已审核 2 / 2")
+        self.assertFalse(workspace.page_dirty)
+        workspace.panel.result_table.item(0, 0).setCheckState(Qt.CheckState.Unchecked)
+        self.assertTrue(workspace.page_dirty)
+        self.assertFalse(workspace.panel.regions[0].manually_reviewed)
+        workspace.panel.undo_review()
+        self.assertTrue(workspace.panel.regions[0].manually_reviewed)
+        self.assertFalse(workspace.page_dirty)
+
+    def test_filtered_page_confirmation_includes_hidden_and_skips_invalid(self):
+        self.open_character_library()
+        workspace = self.workspace
+        regions = [CharacterRegion(15, 10 + row * 40, 25, 30, label=label,
+                                   recognition_score=score, ocr_pending=row == 3)
+                   for row, (label, score) in enumerate((("語", .99), ("者", .2), ("未识别", 0), ("如", .99)))]
+        record = {**workspace.record, "analyzed": True, "regions": [asdict(r) for r in regions]}
+        self.show_library_test_record(record)
+        panel = workspace.panel
+        panel.confidence_filter.setCurrentIndex(1)
+        with patch.object(desktop, "ask_message", return_value=False):
+            panel.confirm_page_button.click()
+        self.assertFalse(any(r.manually_reviewed for r in panel.regions))
+        with patch.object(desktop, "ask_message", return_value=True) as prompt:
+            panel.confirm_page_button.click()
+        self.assertIn("筛选隐藏项", prompt.call_args.args[2])
+        self.assertEqual([r.manually_reviewed for r in panel.regions], [True, True, False, False])
+        self.assertEqual(panel.review_summary.text(), "已审核 2 / 4")
+        self.assertEqual(panel.result_table.currentRow(), 2)
+        for row in (2, 3):
+            self.assertFalse(panel.result_table.item(row, 0).flags() & Qt.ItemFlag.ItemIsUserCheckable)
+        panel.review_filter.setCurrentIndex(panel.review_filter.findData("pending"))
+        self.assertFalse(panel.result_table.isRowHidden(2))
+        self.assertTrue(panel.result_table.isRowHidden(3))
+        panel.review_filter.setCurrentIndex(panel.review_filter.findData("ocr_pending"))
+        self.assertFalse(panel.result_table.isRowHidden(3))
+
+    def test_unreviewed_save_can_continue_cancel_or_save_partial_progress(self):
+        project = self.open_character_library()
+        workspace = self.workspace
+        regions = [CharacterRegion(15, 15 + row * 70, 30, 50, label="字", recognition_score=.99)
+                   for row in range(2)]
+        record = {**workspace.record, "analyzed": True, "regions": [asdict(r) for r in regions]}
+        self.show_library_test_record(record)
+        panel = workspace.panel
+        panel.result_table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+        self.choose_unsaved_action("继续审核", {"继续审核", "仍然保存", "取消"})
+        workspace.export_button.click()
+        self.assertEqual(panel.review_filter.currentData(), "pending")
+        self.assertTrue(workspace.page_dirty)
+        self.choose_unsaved_action("取消", {"继续审核", "仍然保存", "取消"})
+        workspace.export_button.click()
+        self.assertTrue(workspace.page_dirty)
+        self.choose_unsaved_action("仍然保存", {"继续审核", "仍然保存", "取消"})
+        workspace.export_button.click()
+        self.wait()
+        saved = load_record(project.characters, workspace.files[0])
+        self.assertEqual([r["manually_reviewed"] for r in saved["regions"]], [True, False])
+        self.assertFalse(workspace.page_dirty)
+
+    def test_manual_edit_candidate_and_boundary_review_states(self):
+        project = self.open_character_library()
+        workspace = self.workspace
+        regions = [CharacterRegion(15, 15 + row * 70, 30, 50, label="元", recognition_score=.99)
+                   for row in range(2)]
+        record = {**workspace.record, "analyzed": True, "regions": [asdict(r) for r in regions]}
+        record["recognition_binding"] = workspace._project_bindings()[1]
+        self.show_library_test_record(record)
+        panel = workspace.panel
+        editor = panel.result_table.cellWidget(0, 2)
+        editor.setText("无")
+        editor.editingFinished.emit()
+        self.assertTrue(panel.regions[0].manually_reviewed)
+        editor.setText("无元")
+        editor.editingFinished.emit()
+        self.assertEqual(editor.text(), "无")
+        second = panel.result_table.cellWidget(1, 2)
+        panel._fill_reference_candidate(panel.regions[1], second, "元")
+        self.assertTrue(panel.regions[1].manually_reviewed)
+        workspace.save_library_page(confirmed=True)
+        self.wait()
+        self.window.open_library_stage(project, 1)
+        self.wait()
+        panel = workspace.panel
+        panel._remember_review()
+        panel.regions[0].width += 1
+        panel._preview_region_edit_finished(0)
+        self.assertTrue(panel.regions[0].ocr_pending)
+        self.assertFalse(panel.regions[0].manually_reviewed)
+        self.assertTrue(panel.regions[1].manually_reviewed)
+        workspace.export_button.click()
+        self.wait()
+        self.window.open_library_stage(project, "ocr")
+        self.wait()
+        with patch("app.character_project.recognize_with_model", side_effect=self.fake_character_recognition):
+            workspace.reread_modified()
+            self.wait()
+        panel = workspace.panel
+        self.assertFalse(panel.regions[0].ocr_pending)
+        self.assertFalse(panel.regions[0].manually_reviewed)
+        self.assertTrue(panel.regions[1].manually_reviewed)
+
+    def test_explicit_recognition_warns_and_resets_reviewed_characters(self):
+        self.open_character_library()
+        workspace = self.workspace
+        region = CharacterRegion(15, 15, 30, 50, label="元", recognition_score=.99, manually_reviewed=True)
+        record = {**workspace.record, "analyzed": True, "regions": [asdict(region)]}
+        self.show_library_test_record(record)
+        with patch.object(desktop, "ask_message", return_value=False):
+            workspace.recognize_current()
+        self.assertTrue(workspace.panel.regions[0].manually_reviewed)
+        with patch.object(desktop, "ask_message", return_value=True), patch(
+                "app.character_project.recognize_with_model", side_effect=self.fake_character_recognition) as recognize:
+            workspace.recognize_current()
+            self.wait()
+        self.assertFalse(recognize.call_args.args[1][0].manually_reviewed)
+        self.assertFalse(workspace.panel.regions[0].manually_reviewed)
+
+    def test_page_review_is_independent_of_automatic_reference_match(self):
+        self.open_character_library()
+        workspace = self.workspace
+        regions = [CharacterRegion(15, 15 + row * 70, 30, 50, label="語", recognition_score=.99)
+                   for row in range(2)]
+        record = {**workspace.record, "analyzed": True, "regions": [asdict(r) for r in regions]}
+        self.show_library_test_record(record)
+        panel = workspace.panel
+        panel.set_reference_candidates({region.uid: {"status": "same", "reason": "经文一致"}
+                                        for region in panel.regions}, enabled=True)
+        self.assertFalse(any(r.manually_reviewed for r in panel.regions))
+        self.assertEqual(panel.result_table.item(0, 4).text(), "一致")
+        panel.confirm_page_button.click()
+        self.assertTrue(all(r.manually_reviewed for r in panel.regions))
+        self.assertEqual(panel.result_table.item(0, 4).text(), "一致")
+        self.assertEqual(panel.review_summary.text(), "已审核 2 / 2")
+        panel.result_table.item(0, 0).setCheckState(Qt.CheckState.Unchecked)
+        self.assertEqual(panel.result_table.item(0, 4).text(), "一致")
+
+    def test_clicking_result_only_brings_offscreen_glyph_into_view_without_zooming(self):
         self.open_character_library()
         workspace = self.workspace
         regions = [CharacterRegion(15 + i * 50, 25 + i * 30, 20, 26, label="法", recognition_score=.98)
                    for i in range(3)]
         record = {**workspace.record, "analyzed": True, "regions": [asdict(region) for region in regions]}
-        workspace._show_page(Image.open(workspace.files[0]).convert("RGBA"), record, 0)
+        self.show_library_test_record(record)
         self.app.processEvents()
         panel = workspace.panel
         table, preview = panel.result_table, panel.preview
@@ -1072,14 +1394,19 @@ class WorkspaceLayoutTests(unittest.TestCase):
             QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, modifiers,
                              table.visualItemRect(item).center())
 
-        def assert_centered(row):
+        def assert_visible(row):
             self.assertEqual(preview.selected, row)
-            self.assertLess((preview._display_rect(row).center() - QRectF(preview.rect()).center()).manhattanLength(),
-                            1e-6)
+            viewport = QRectF(preview.rect()).adjusted(12, 12, -12, -12)
+            region = preview._display_rect(row)
+            self.assertGreaterEqual(region.left(), viewport.left() - 1)
+            self.assertGreaterEqual(region.top(), viewport.top() - 1)
+            self.assertLessEqual(region.right(), viewport.right() + 1)
+            self.assertLessEqual(region.bottom(), viewport.bottom() + 1)
             self.assertEqual(preview.zoom, 3.75)
 
         click_result(0, 1)
-        assert_centered(0)
+        assert_visible(0)
+        self.assertGreater((preview._display_rect(0).center() - QRectF(preview.rect()).center()).manhattanLength(), 1)
         pan = QPointF(preview.pan)
         click_result(1, 0, Qt.KeyboardModifier.ShiftModifier)
         self.assertEqual(panel.selected_rows(), [1, 0])
@@ -1087,16 +1414,69 @@ class WorkspaceLayoutTests(unittest.TestCase):
 
         editor = table.cellWidget(2, 2)
         QTest.mouseClick(editor, Qt.MouseButton.LeftButton)
-        assert_centered(2)
+        assert_visible(2)
         self.assertTrue(editor.hasFocus())
-        preview.pan += QPointF(-140, 30)
+        before_editor_click = QPointF(preview.pan)
         QTest.mouseClick(editor, Qt.MouseButton.LeftButton)
-        assert_centered(2)
+        self.assertEqual(preview.pan, before_editor_click)
+        preview.pan += QPointF(-140, 30)
+        item = table.item(2, 0)
+        QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton,
+                         pos=table.visualItemRect(item).center())
+        assert_visible(2)
 
         preview.pan += QPointF(75, 35)
         pan = QPointF(preview.pan)
         panel.refresh_table()
         self.assertEqual(preview.pan, pan)
+
+    def test_extraction_result_keeps_visible_glyph_still_and_moves_only_required_axes(self):
+        self.open_character_library(stage="extract")
+        regions = [CharacterRegion(20, 20, 24, 28), CharacterRegion(130, 90, 24, 28)]
+        record = {**self.workspace.record, "analyzed": True, "regions": [asdict(region) for region in regions]}
+        self.workspace._show_page(Image.open(self.workspace.files[0]).convert("RGBA"), record, 0)
+        self.app.processEvents()
+        preview = self.workspace.panel.preview
+        table = self.workspace.panel.result_table
+        preview.zoom = 2
+        viewport = QRectF(preview.rect()).adjusted(12, 12, -12, -12)
+        for edge in ("left", "right", "top", "bottom"):
+            with self.subTest(edge=edge):
+                preview.center_on_region(0)
+                region = preview._display_rect(0)
+                offsets = {"left": QPointF(viewport.left() - region.left() - 30, 0),
+                           "right": QPointF(viewport.right() - region.right() + 30, 0),
+                           "top": QPointF(0, viewport.top() - region.top() - 30),
+                           "bottom": QPointF(0, viewport.bottom() - region.bottom() + 30)}
+                preview.pan += offsets[edge]
+                before = QPointF(preview.pan)
+                item = table.item(0, 0)
+                QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton,
+                                 pos=table.visualItemRect(item).center())
+                self.assertEqual(preview.zoom, 2)
+                self.assertTrue(viewport.adjusted(-.001, -.001, .001, .001).contains(preview._display_rect(0)))
+                movement = preview.pan - before
+                self.assertAlmostEqual(movement.manhattanLength(), 30)
+                if edge in ("left", "right"):
+                    self.assertEqual(movement.y(), 0)
+                else:
+                    self.assertEqual(movement.x(), 0)
+                before = QPointF(preview.pan)
+                self.workspace.panel._locate_clicked_result(0, 1)
+                self.assertEqual(preview.pan, before)
+
+        preview.zoom = 100
+        preview.center_on_region(0)
+        before = QPointF(preview.pan)
+        preview.ensure_region_visible(0)
+        self.assertEqual(preview.pan, before)
+        self.assertEqual(preview.zoom, 100)
+        preview.pan += QPointF(100000, -100000)
+        preview.ensure_region_visible(0)
+        self.assertTrue(preview._display_rect(0).adjusted(-.001, -.001, .001, .001).contains(viewport))
+        before = QPointF(preview.pan)
+        preview.ensure_region_visible(0)
+        self.assertEqual(preview.pan, before)
 
     def test_library_reference_uses_columns_and_keeps_editor_when_candidates_arrive(self):
         from app.reference_text import ReferenceMatcher
@@ -1109,7 +1489,7 @@ class WorkspaceLayoutTests(unittest.TestCase):
                    for column, text in enumerate(("語者不", "此法元", "布施如", "行布施"))
                    for row, char in enumerate(text)]
         record = {**workspace.record, "analyzed": True, "regions": [asdict(region) for region in regions]}
-        save_record(project.characters, record)
+        self.save_library_test_record(project, record)
         workspace.load_page(0)
         self.wait()
         panel = workspace.panel
@@ -1154,7 +1534,7 @@ class WorkspaceLayoutTests(unittest.TestCase):
         regions = [CharacterRegion(40, 15 + i * 31, 25, 25, label=char)
                    for i, char in enumerate("天地元黃")]
         record = {**workspace.record, "analyzed": True, "regions": [asdict(region) for region in regions]}
-        save_record(project.characters, record)
+        self.save_library_test_record(project, record)
         workspace.load_page(0)
         self.wait()
         matcher = workspace.reference_matcher = ReferenceMatcher("天地玄黃")
@@ -1184,7 +1564,7 @@ class WorkspaceLayoutTests(unittest.TestCase):
             self.assertEqual(workspace.panel.result_table.rowCount(), 0)
 
     def test_library_character_layout_local_recognition_and_save(self):
-        project = self.open_character_library()
+        project = self.open_character_library(stage="extract")
         workspace = self.workspace
         defaults = project.data["bindings"]["characters"]["algorithm"]
         workspace.project_segment.setCurrentIndex(1)
@@ -1195,7 +1575,7 @@ class WorkspaceLayoutTests(unittest.TestCase):
         self.assertEqual(workspace.project_files.count(), 2)
         self.assertEqual(workspace.project_files.currentRow(), 0)
         self.assertTrue(workspace.project_actions.isAncestorOf(workspace.analyze_button))
-        self.assertTrue(workspace.project_actions.isAncestorOf(workspace.export_button))
+        self.assertTrue(workspace.panel.preview_frame.isAncestorOf(workspace.export_button))
         self.assertTrue(workspace.project_actions.isAncestorOf(workspace.batch_button))
         regions = [CharacterRegion(12, 12, 35, 60), CharacterRegion(18, 92, 22, 40)]
         with patch("app.character_project.segment_page_regions", return_value=regions), patch(
@@ -1228,38 +1608,23 @@ class WorkspaceLayoutTests(unittest.TestCase):
         self.assertFalse(panel.undo_button.isVisible())
         self.assertEqual([panel.result_table.item(row, 0).text() for row in range(2)], ["1.1", "1.2"])
         self.assertEqual(panel.preview.region_numbers, ["1.1", "1.2"])
-        panel.confidence_filter.setCurrentIndex(2)
-        self.assertTrue(panel.result_table.isRowHidden(0))
-        self.assertFalse(panel.result_table.isRowHidden(1))
-        panel.confidence_filter.setCurrentIndex(0)
-        editor = panel.result_table.cellWidget(1, 2)
-        editor.setText("妙")
-        editor.editingFinished.emit()
-        old_uid = panel.regions[0].uid
+        self.assertIsNone(panel.result_table.cellWidget(1, 2))
+        self.assertFalse(panel.confidence_filter.isVisible())
+        self.assertTrue(all(region.ocr_pending for region in panel.regions))
         panel.add_button.click()
-        self.assertEqual(sum(r.ocr_pending for r in panel.regions), 1)
-        with patch("app.character_workspace.recognize_for_review", side_effect=self.fake_character_recognition) as ocr:
-            panel.reread_button.click()
-            self.wait()
-        self.assertEqual(len(ocr.call_args.args[1]), 1)
-        self.assertEqual(next(r.label for r in panel.regions if r.uid == old_uid), "字")
-        self.assertIn("妙", [r.label for r in panel.regions])
+        self.assertEqual(len(panel.regions), 3)
         panel.preview.setFocus()
         QTest.keyClick(panel.preview, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
-        self.assertEqual(sum(r.ocr_pending for r in panel.regions), 1)
-        QTest.keyClick(panel.preview, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
         self.assertEqual(len(panel.regions), 2)
-        with patch.object(desktop, "ask_message", return_value=True) as warn:
-            workspace.export_button.click()
-            self.wait()
-        self.assertIn("1 个低置信", warn.call_args.args[2])
+        workspace.export_button.click()
+        self.wait()
         saved = load_record(project.characters, workspace.files[0])
-        self.assertEqual([region["label"] for region in saved["regions"]], ["字", "妙"])
+        self.assertEqual([region["label"] for region in saved["regions"]], ["未识别", "未识别"])
         self.assertEqual(len(saved["exports"]), 2)
         self.assertFalse(workspace.page_dirty)
-        editor = panel.result_table.cellWidget(1, 2)
-        editor.setText("文")
-        editor.editingFinished.emit()
+        panel._remember_review()
+        panel.regions[0].width += 1
+        panel._preview_region_edit_finished(0)
         self.choose_unsaved_action("取消", {"保存", "丢弃", "取消"})
         workspace.next_button.click()
         self.assertEqual(workspace.current_index, 0)
@@ -1275,11 +1640,12 @@ class WorkspaceLayoutTests(unittest.TestCase):
         self.assertEqual(load_record(project.characters, workspace.files[0]), saved)
 
     def test_library_character_batch_skips_existing_and_does_not_open_review_page(self):
-        project = self.open_character_library()
+        project = self.open_character_library(stage="extract")
         workspace = self.workspace
         first = workspace.files[0]
-        record = {**workspace.record, "analyzed": True}
-        save_record(project.characters, record)
+        record = {**workspace.record, "analyzed": True,
+                  "regions": [asdict(CharacterRegion(10, 10, 45, 70, ocr_pending=True))]}
+        self.save_library_test_record(project, record)
         workspace.records[record["source"]] = record
         with patch.object(desktop, "batch_existing_choice", return_value=False) as choice, patch(
                 "app.character_project.segment_page_regions", side_effect=lambda *_: [CharacterRegion(10, 10, 45, 70)]) as segment, patch(
@@ -1290,6 +1656,8 @@ class WorkspaceLayoutTests(unittest.TestCase):
         self.assertEqual(segment.call_count, 1)
         self.assertEqual(load_record(project.characters, first), record)
         self.assertEqual(len(load_record(project.characters, workspace.files[1])["exports"]), 1)
+        self.assertTrue(all(not region.get("manually_reviewed") for region in
+                            load_record(project.characters, workspace.files[1])["regions"]))
         self.assertEqual(workspace.pages.currentIndex(), 0)
         self.assertIn("跳过 1 张", workspace.status.text())
 
@@ -1300,16 +1668,23 @@ class WorkspaceLayoutTests(unittest.TestCase):
         workspace = self.workspace
         regions = [CharacterRegion(40, 15 + i * 31, 25, 25, label=char, recognition_score=.99)
                    for i, char in enumerate("天地元黃")]
-        record = {**workspace.record, "analyzed": True, "regions": [asdict(region) for region in regions]}
+        record = {**workspace.record, "analyzed": True, "ocr_completed": True,
+                  "regions": [asdict(region) for region in regions]}
         first = workspace.files[0]
-        save_record(project.characters, record)
+        self.save_library_test_record(project, record)
+        second = {**record, "source": str(workspace.files[1]), "fingerprint": fingerprint(workspace.files[1]),
+                  "ocr_completed": False, "regions": [asdict(CharacterRegion(10, 10, 45, 70, ocr_pending=True))],
+                  "exports": {}}
+        self.save_library_test_record(project, second)
+        workspace.records[second["source"]] = second
+        workspace.records[record["source"]] = record
         workspace.load_page(0)
         self.wait()
         workspace.reference_matcher = ReferenceMatcher("天地玄黃")
         workspace._set_reference_enabled(True)
         with patch.object(desktop, "batch_existing_choice", return_value=False), patch(
                 "app.character_project.segment_page_regions", side_effect=lambda *_: [CharacterRegion(10, 10, 45, 70)]), patch(
-                "app.character_project.recognize_for_review", side_effect=self.fake_character_recognition) as recognize:
+                "app.character_project.recognize_with_model", side_effect=self.fake_character_recognition) as recognize:
             workspace.batch_button.click()
             self.wait()
         self.assertEqual(recognize.call_count, 1)
@@ -1329,7 +1704,7 @@ class WorkspaceLayoutTests(unittest.TestCase):
         saved = load_record(project.characters, first)
         self.assertEqual(saved["regions"][2]["label"], "玄")
         self.assertTrue(saved["regions"][2]["manually_reviewed"])
-        self.assertEqual(len(saved["exports"]), 1)
+        self.assertEqual(len(saved["exports"]), 4)
         self.assertFalse(review.save.isEnabled())
 
     def test_tab_switches_preserve_canvas_selection_and_never_start_analysis(self):
@@ -1464,7 +1839,7 @@ class WorkspaceLayoutTests(unittest.TestCase):
         self.window.resize(1280, 720)
         self.window.show()
         self.window.workspace_tabs.setCurrentIndex(1)
-        panel.arrange_library_review(QLabel("字帖001.png"), QWidget(), .5)
+        panel.arrange_library_review(QLabel("字帖001.png"), QWidget(), .5, stage="extract")
         self.app.processEvents()
         canvas = panel.preview
         table = panel.result_table
@@ -1508,6 +1883,30 @@ class WorkspaceLayoutTests(unittest.TestCase):
         panel.merge_button.click()
         self.assertEqual(len(panel.regions), count - 1)
         self.assertEqual(sum(region.ocr_pending for region in panel.regions), 1)
+
+    def test_extraction_review_is_separate_from_ocr_review(self):
+        panel = self.workspace.panel
+        panel.arrange_library_review(QLabel("字帖001.png"), QWidget(), .5, stage="extract")
+        panel.regions[0].manually_reviewed = True
+        self.assertEqual(panel.confirm_page_button.text(), "通过审核")
+        self.assertFalse(panel.regions[0].segmentation_reviewed)
+        previous_status = panel.regions[0].status
+        panel.result_table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+        self.assertTrue(panel.regions[0].segmentation_reviewed)
+        self.assertTrue(panel.regions[0].manually_reviewed)
+        self.assertEqual(panel.regions[0].status, previous_status)
+        panel.result_table.item(0, 0).setCheckState(Qt.CheckState.Unchecked)
+
+        panel.confirm_page_button.click()
+        self.assertTrue(all(region.segmentation_reviewed for region in panel.regions))
+        self.assertTrue(panel.regions[0].manually_reviewed)
+        self.assertIn("分字已审核", panel.review_summary.text())
+
+        panel._remember_review()
+        panel.regions[0].x += 1
+        panel._preview_region_edit_finished(0)
+        self.assertFalse(panel.regions[0].segmentation_reviewed)
+        self.assertFalse(panel.regions[0].manually_reviewed)
 
     def test_tables_page_without_losing_source_row_and_filter_operates(self):
         self.workspace.pages.setCurrentIndex(2)

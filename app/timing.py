@@ -6,11 +6,32 @@ from datetime import datetime
 import json
 from pathlib import Path
 from threading import Lock
+from functools import wraps
+from time import perf_counter
 
 
 ROOT = Path(__file__).resolve().parent.parent
 TIMING_LOG = ROOT / "logs" / "处理耗时.log"
 _LOCK = Lock()
+
+
+def time_page_stage(stage):
+    """为单字导出和缩略图记录独立耗时，失败也保留记录。"""
+    def decorate(function):
+        @wraps(function)
+        def measured(image, record, *args, **kwargs):
+            started = perf_counter()
+            state = "完成"
+            try:
+                return function(image, record, *args, **kwargs)
+            except BaseException:
+                state = "未完成"
+                raise
+            finally:
+                write_timing(stage, record.get("source"), perf_counter() - started, status=state,
+                             字数=len(record.get("regions", ())))
+        return measured
+    return decorate
 
 
 def write_timing(stage: str, source, elapsed: float, *, algorithm="", status="完成", detail="", **extra) -> None:

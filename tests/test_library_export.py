@@ -124,3 +124,15 @@ class LibraryExportTests(TestCase):
         stage.publish.click()
         self.wait_for(lambda: stage.task is None and stage.last_directory is not None and not stage.preview_worker)
         self.assertCountEqual([path.name for path in self.output.iterdir()], planned)
+
+    def test_damaged_coordinated_record_skips_only_affected_glyph(self):
+        broken = self.project.metadata / "统一记录" / f"{self.glyphs[0].uid}.json"
+        broken.write_text("{", encoding="utf-8")
+        stage = LibraryExportStage(None)
+        self.addCleanup(stage.close)
+        with patch.object(self.project, "glyphs", return_value=iter(self.glyphs)):
+            stage.load(self.project)
+            self.wait_for(lambda: stage.task is None)
+        self.assertEqual(stage.items, self.glyphs[1:])
+        self.assertEqual(len(stage.issues), 1)
+        self.assertIn("统一记录无法读取", stage.issues[0])

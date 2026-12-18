@@ -47,15 +47,15 @@ def save_review_edits(root, records, drafts, settings, include_pending=False,
                              f"{Path(source).name}：{message}")
 
             report(0, f"保存校对 {number + 1}/{len(grouped)}")
+            record["pending_export"] = bool(record.get("pending_export") and
+                                            set(regions) - set(changes))
             if export_uids:
                 if needs_export_pixels(record, root, config, only_uids=export_uids):
                     image = read_text_image(Path(source))
                 sync_exports(image, record, root, config, include_pending, report, cancelled,
                              source in overwrite_sources, only_uids=export_uids)
-            # 图片已完成提交，即使收到取消请求也要保存对应记录。
-            record["pending_export"] = bool(record.get("pending_export") and
-                                            set(regions) - set(changes))
-            save_record(root, record)
+            else:
+                save_record(root, record)
             updated[source] = record
             saved.extend((source, uid) for uid in changes)
         except CharacterCancelled:

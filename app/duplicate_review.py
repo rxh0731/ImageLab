@@ -1,12 +1,11 @@
 """字库重复字形检查工作台。"""
-import json
 from pathlib import Path
 from PIL import Image
 from PySide6.QtCore import QSignalBlocker,QSize,Qt
 from PySide6.QtGui import QIcon,QImage,QPixmap
 from PySide6.QtWidgets import QAbstractItemView,QCheckBox,QHBoxLayout,QLabel,QListWidget,QListWidgetItem,QSplitter,QVBoxLayout,QWidget
 from .character_workspace import CharacterTask
-from .duplicate_matching import scan_duplicate_groups
+from .duplicate_matching import DuplicateScanCache, scan_duplicate_groups
 from .layout_widgets import TaskProgressLine
 from .library_project import write_json
 from .library_ui import button,card
@@ -16,6 +15,39 @@ class DuplicateReviewStage(QWidget):
     def __init__(self,window):
         super().__init__(window); self.window=window; self.project=None; self.task=None; self.groups=[]; self.group_index=0; self.decisions={}; self._build_ui()
         self.label_corrections = {}
+        self.scan_cache = DuplicateScanCache()
+        self._position_restore = None
+
+    def set_position_restore(self, state):
+        self._position_restore = state if isinstance(state, dict) else None
+
+    def capture_position(self):
+        group = self._current_group()
+        item = self.candidate_list.currentItem()
+        return {"digest": group['digest'] if group else "", "index": self.group_index,
+                "selected": item.data(Qt.ItemDataRole.UserRole) if item else "",
+                "same_name": self.same_name_only.isChecked(), "pending": self.pending_only.isChecked(),
+                "scroll": self.group_list.verticalScrollBar().value(),
+                "candidate_scroll": self.candidate_list.verticalScrollBar().value()}
+
+    def _restore_position_after_scan(self):
+        from .workspace_position import position_index, restore_scroll
+        state, self._position_restore = self._position_restore, None
+        if not state:
+            return
+        with QSignalBlocker(self.same_name_only), QSignalBlocker(self.pending_only):
+            self.same_name_only.setChecked(bool(state.get("same_name", False)))
+            self.pending_only.setChecked(bool(state.get("pending", True)))
+        visible = self._visible_groups()
+        self.group_index = next((i for i, group in enumerate(visible) if group['digest'] == state.get("digest")),
+                                position_index(state.get("index"), len(visible)))
+        self._filter_groups()
+        for row in range(self.candidate_list.count()):
+            if self.candidate_list.item(row).data(Qt.ItemDataRole.UserRole) == state.get("selected"):
+                self.candidate_list.setCurrentRow(row)
+                break
+        restore_scroll(self.group_list, state.get("scroll", 0))
+        restore_scroll(self.candidate_list, state.get("candidate_scroll", 0))
     def _build_ui(self):
         root=QVBoxLayout(self); root.setContentsMargins(8,6,8,8)
         body=self.body=QSplitter(Qt.Orientation.Horizontal)
@@ -37,31 +69,30 @@ class DuplicateReviewStage(QWidget):
     def load(self, project):
         self.project = project
         self.groups, self.group_index = [], 0
-        self._load_decisions()
         self._filter_groups()
         self.scan()
     def _decision_path(self): return self.project.metadata/'重复字形检查.json'
-    def _load_decisions(self):
-        try: self.decisions=json.loads(self._decision_path().read_text(encoding='utf-8')).get('groups',{}) if self._decision_path().is_file() else {}
-        except (OSError,ValueError): self.decisions={}
     def scan(self):
         if self.task or not self.project:return
         project=self.project
 
         def job(task):
             glyphs, issues = [], []
+            decisions = project.duplicate_decisions()
             for index, glyph in enumerate(project.glyphs(issues)):
                 if index % 32 == 0:
                     task.report(0, f'正在整理待检查字形 · 已找到 {index+1} 张')
                 glyphs.append(glyph)
             corrections = project.glyph_label_corrections()
-            groups, failed = scan_duplicate_groups(glyphs, task.report)
-            return {'groups': groups, 'corrections': corrections, 'issues': len(issues) + failed}
+            groups, failed = scan_duplicate_groups(glyphs, task.report, cache=self.scan_cache)
+            return {'groups': groups, 'corrections': corrections, 'issues': issues, 'failed': failed,
+                    'decisions': decisions}
 
         self.body.setEnabled(False)
         self.continue_button.setEnabled(False)
         self.cancel_scan.setEnabled(True)
         self.cancel_scan.show()
+        self.status.setToolTip('')
         self._show_progress(0, '正在整理待检查字形…')
         self.progress.bar.show()
         worker = self.task = CharacterTask(job, self)
@@ -93,11 +124,18 @@ class DuplicateReviewStage(QWidget):
         if result.get('cancelled'): self.status.setText('检查已取消'); return
         if result.get('error'): self.status.setText(f'检查失败 · {result["error"]}'); return
         self.label_corrections = result['corrections']
+        self.decisions = result['decisions']
         self.groups=result['groups']; self.group_index=0; self._filter_groups()
+        self._restore_position_after_scan()
         message = f'检查完成 · 找到 {len(self.groups)} 组候选'
-        if result['issues']:
-            message += f' · {result["issues"]} 项来源或图片无法读取'
+        count = len(result['issues']) + result['failed']
+        if count:
+            message += f' · {count} 项来源或图片无法读取'
+            if result['issues']:
+                message += f' · {result["issues"][0]}'
         self.status.setText(message)
+        if result['issues']:
+            self.status.setToolTip('\n'.join([message, *result['issues']]))
 
     def _decision_state(self, group):
         decision = self.decisions.get(group['digest'])
@@ -190,8 +228,10 @@ class DuplicateReviewStage(QWidget):
         decisions.pop(group['digest'], None)
         decisions[group['digest']] = decision
         try:
+            if self.project.duplicate_decisions() != self.decisions:
+                raise ValueError('查重记录已改变，请重新扫描后再保存。')
             write_json(self._decision_path(), {'version': 1, 'groups': decisions})
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             self.status.setText(f'无法保存查重决定 · {exc}')
             return
         self.decisions = decisions

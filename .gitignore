@@ -79,13 +79,16 @@ __pycache__/
 /outputs/
 /logs/
 /.preview_cache/
+/.tmp-edge-*/
 .imagelab_previews/
 .imagelab-review/
 .imagelab-export-*/
+.imagelab-backup-*/
 /字库/
 /templates/*.json
 /models/ocr/
 *.log
+/design/*/本次批次日志摘录.jsonl
 *.tmp
 *.temp
 *.bak

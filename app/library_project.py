@@ -12,21 +12,24 @@ import json
 import os
 import re
 import shutil
+from stat import S_ISREG
 import tempfile
 from uuid import uuid4
 
 from PIL import Image
 import warnings
 
-from .character_project import (DEFAULT_SETTINGS, SEGMENTATION_ADJUSTMENTS, analyze_page, fingerprint,
+from .character_project import (DEFAULT_SETTINGS, SEGMENTATION_ADJUSTMENTS, SEGMENTATION_POSTPROCESS_VERSION,
+                                analyze_page, fingerprint,
                                 load_record, record_path, thumbnail_path)
 from .character_order import ordered_character_records
 from .exporting import export_image, read_dpi
-from .ocr_models import DEFAULT_MODEL, MODELS, model_info
+from .ocr_models import DEFAULT_MODEL, MODELS, model_info, pipeline_info
 from .ocr import is_single_cjk
 
 ROOT = Path(__file__).resolve().parent.parent
 ALGORITHM_CATALOG_FILE = ROOT / "templates" / "算法目录.json"
+ALGORITHM_RELEASES = {stage: {} for stage in ("cleanup", "characters", "ocr")}
 SUFFIXES = {".png", ".tif", ".tiff", ".jpg", ".jpeg", ".bmp", ".webp"}
 FORMATS = ("png", "tif", "jpg", "psd")
 WORK_DIRECTORIES = {
@@ -42,6 +45,8 @@ ALGORITHMS = {
     "ocr": {key: (model.name, key) for key, model in MODELS.items()},
     "cleanup": {
         "cleanup-shiefuping-v2": ("抠图算法-谢福平手书", "xiefuping_cleanup"),
+        "cleanup-shiefuping-v3": ("抠图算法-谢福平手书（边缘清理）", "xiefuping_edge_cleanup"),
+        "cleanup-shiefuping-v4": ("抠图算法-谢福平手书（边缘与散点清理）", "xiefuping_speck_cleanup"),
         "cleanup-taishan-v1": ("抠图算法-泰山金刚经", "taishan_cleanup"),
         "cleanup-shiefuping-v1": ("抠图算法-谢福平手书（旧版）", "baseline_v1.processing"),
         "cleanup-mohe-v1": ("抠图算法-摩诃般若", "mohe_cleanup"),
@@ -72,6 +77,10 @@ ALGORITHM_DEFAULT_PARAMS = {
 }
 ALGORITHM_DEFAULT_PARAMS["cleanup"]["cleanup-shiefuping-v2"] = dict(
     ALGORITHM_DEFAULT_PARAMS["cleanup"]["cleanup-shiefuping-v1"])
+ALGORITHM_DEFAULT_PARAMS["cleanup"]["cleanup-shiefuping-v3"] = dict(
+    ALGORITHM_DEFAULT_PARAMS["cleanup"]["cleanup-shiefuping-v2"])
+ALGORITHM_DEFAULT_PARAMS["cleanup"]["cleanup-shiefuping-v4"] = dict(
+    ALGORITHM_DEFAULT_PARAMS["cleanup"]["cleanup-shiefuping-v3"])
 # 兼容已经创建的字库项目。新建或重新选择算法时统一保存为上面的正式名称。
 LEGACY_ALGORITHM_ALIASES = {
     "imagelab-cleanup-v1": "cleanup-shiefuping-v1",
@@ -178,6 +187,8 @@ def _load_algorithm_catalog():
             # 内置算法的实现和名称随程序发布，目录文件保留用户保存的参数。
             ALGORITHMS[stage].setdefault(identity, (entry["name"], module))
             ALGORITHM_DEFAULT_PARAMS.setdefault(stage, {})[identity] = dict(entry.get("params", {}))
+            if isinstance(entry.get("release"), dict):
+                ALGORITHM_RELEASES[stage][identity] = entry["release"]
 
 
 _load_algorithm_catalog()
@@ -195,20 +206,46 @@ def algorithm_parameters(stage, identity):
 
 
 def save_algorithm_parameters(stage, identity, params):
-    """保存算法的全局默认参数，不修改已有字库项目的参数快照。"""
+    """发布下一参数版本，保留已有版本。"""
     canonical = LEGACY_ALGORITHM_ALIASES.get(identity, identity)
-    ALGORITHM_DEFAULT_PARAMS.setdefault(stage, {})[canonical] = deepcopy(params)
+    previous = ALGORITHM_RELEASES[stage].get(canonical, {})
+    family = previous.get("family", canonical)
+    title = previous.get("title", algorithm_info(stage, canonical)[0])
+    if (digest_parameters(algorithm_parameters(stage, canonical)) == digest_parameters(params)
+            and all(previous.get(key, value) == value for key, value in _algorithm_version(stage, canonical).items())):
+        return canonical
+    revision = ALGORITHM_RELEASES[stage].get(latest_algorithm(stage, canonical), {}).get("revision", 1) + 1
+    return register_algorithm(stage, f"{title}（修订 {revision}）", canonical, params,
+                              family=family, revision=revision, title=title)
+
+
+def latest_algorithm(stage, identity):
+    """查询同系列已发布的最新版本。"""
+    canonical = LEGACY_ALGORITHM_ALIASES.get(identity, identity)
+    family = ALGORITHM_RELEASES[stage].get(canonical, {}).get("family", canonical)
+    versions = [(entry["revision"], key) for key, entry in ALGORITHM_RELEASES[stage].items()
+                if entry.get("family") == family]
+    return max(versions)[1] if versions else canonical
+
+
+def _write_algorithm_release(stage, identity, name, module, params, release):
     custom = {current_stage: {} for current_stage in ALGORITHMS}
     for current_stage, entries in ALGORITHMS.items():
-        for current_identity, (name, module) in entries.items():
+        for current_identity, (current_name, current_module) in entries.items():
             custom[current_stage][current_identity] = {
-                "name": name, "module": module,
+                "name": current_name, "module": current_module,
                 "params": ALGORITHM_DEFAULT_PARAMS.get(current_stage, {}).get(current_identity, {}),
             }
+            if version := ALGORITHM_RELEASES[current_stage].get(current_identity):
+                custom[current_stage][current_identity]["release"] = version
+    custom[stage][identity] = {"name": name, "module": module, "params": params, "release": release}
     write_json(ALGORITHM_CATALOG_FILE, custom)
+    ALGORITHMS[stage][identity] = (name, module)
+    ALGORITHM_DEFAULT_PARAMS.setdefault(stage, {})[identity] = deepcopy(params)
+    ALGORITHM_RELEASES[stage][identity] = release
 
 
-def register_algorithm(stage, name, base_identity, params):
+def register_algorithm(stage, name, base_identity, params, *, family=None, revision=1, title=None):
     """注册一个保留原算法的独立参数版本。"""
     name = validate_name(name)
     if any(title == name for entries in ALGORITHMS.values() for title, _ in entries.values()):
@@ -216,9 +253,9 @@ def register_algorithm(stage, name, base_identity, params):
     canonical = LEGACY_ALGORITHM_ALIASES.get(base_identity, base_identity)
     _, module = algorithm_info(stage, canonical)
     identity = f"{stage}-custom-{uuid4().hex[:12]}"
-    ALGORITHMS[stage][identity] = (name, module)
-    ALGORITHM_DEFAULT_PARAMS.setdefault(stage, {})[identity] = deepcopy(params)
-    save_algorithm_parameters(stage, identity, params)
+    release = {**_algorithm_version(stage, canonical), "family": family or identity,
+               "revision": revision, "title": title or name}
+    _write_algorithm_release(stage, identity, name, module, params, release)
     return identity
 
 
@@ -239,19 +276,35 @@ def algorithm_users(libraries, stage, identity):
             if stage == "cleanup" and any(item.get("algorithm") == canonical
                                           for item in data.get("cleanup_overrides", {}).values()):
                 bound = canonical
-            if LEGACY_ALGORITHM_ALIASES.get(bound, bound) == canonical:
+            used = LEGACY_ALGORITHM_ALIASES.get(bound, bound) == canonical
+            if not used and stage in PAGE_BINDING_FIELDS:
+                folder = manifest.parent.parent
+                used = any(_record_uses_algorithm(path, stage, canonical)
+                           for name in (WORK_DIRECTORIES["单字"], "单字")
+                           for path in (folder / name / ".imagelab-review").glob("*.json"))
+            if used:
                 users.append(str(data.get("name", manifest.parent.parent.name)))
         except (OSError, ValueError, AttributeError):
             continue
     return users
 
 
-def bound_algorithm(stage, binding):
+def _record_uses_algorithm(path, stage, identity):
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        saved = record.get(PAGE_BINDING_FIELDS[stage], {}).get("algorithm")
+        return LEGACY_ALGORITHM_ALIASES.get(saved, saved) == identity
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def bound_algorithm(stage, binding, *, actual=None):
     identity = binding["algorithm"]
     module = algorithm(stage, identity)
     expected = binding.get("implementation_sha256")
     if expected:
-        actual = digest_file(Path(module.__file__))
+        if actual is None:
+            actual = digest_file(Path(module.__file__))
         if stage == "characters":
             actual = SEGMENTATION_LINE_ENDING_DIGESTS.get(actual, actual)
             expected = SEGMENTATION_LINE_ENDING_DIGESTS.get(expected, expected)
@@ -265,27 +318,96 @@ def bound_algorithm(stage, binding):
                                    and expected in PREVIOUS_SEGMENTATION_DIGESTS)
         compatible_mohe = (stage == "characters" and actual in MOHE_SEGMENTATION_CURRENT_DIGESTS
                            and expected in MOHE_SEGMENTATION_PREVIOUS_DIGESTS | MOHE_SEGMENTATION_CURRENT_DIGESTS)
-        if actual != expected and not (compatible_baseline or compatible_segmentation or compatible_mohe):
+        if actual != expected and (binding.get("version_locked") or binding.get("revision") or
+                                   not (compatible_baseline or compatible_segmentation or compatible_mohe)):
             raise ValueError(f"算法 {identity} 的实现与项目记录不一致。")
     return module
 
 
+def _algorithm_version(stage, identity):
+    """取得当前安装中的实现、公共处理流程或模型版本。"""
+    if stage == "ocr":
+        _, model_id = algorithm_info(stage, identity)
+        model = model_info(model_id)
+        return {"ocr_model": model.name, "ocr_sha256": model.sha256, "ocr_pipeline": pipeline_info(model_id)}
+    module = algorithm(stage, identity)
+    digest = digest_file(Path(module.__file__))
+    version = {"implementation_sha256": SEGMENTATION_LINE_ENDING_DIGESTS.get(digest, digest)
+               if stage == "characters" else digest}
+    if stage == "characters":
+        version["postprocess_version"] = SEGMENTATION_POSTPROCESS_VERSION
+        version["shared_implementation_sha256"] = _source_version("baseline_v1/segmentation.py", "polygon_spacing.py")
+    elif stage == "cleanup":
+        version["shared_implementation_sha256"] = _source_version("processing.py", "baseline_v1/processing.py", "exporting.py")
+    return version
+
+
+def _source_version(*paths):
+    """对共享实现统一换行后生成摘要。"""
+    digests = {}
+    for path in paths:
+        source = (ROOT / "app" / path).read_bytes().replace(b"\r\n", b"\n")
+        digests[path] = sha256(source).hexdigest()
+    return digest_parameters(digests)
+
+
+def _check_algorithm_version(stage, identity, expected, actual):
+    if any(expected.get(key) != value for key, value in actual.items() if key != "ocr_model"):
+        name = algorithm_info(stage, identity)[0]
+        raise ValueError(f"当前安装缺少「{name}」绑定的运行版本，请使用对应版本或在字库设置中更新。")
+
+
 def published_binding(stage, identity, template, params):
     canonical = LEGACY_ALGORITHM_ALIASES.get(identity, identity)
+    version = _algorithm_version(stage, canonical)
+    if release := ALGORITHM_RELEASES[stage].get(canonical):
+        version = {key: release[key] for key in (*version, "revision") if key in release}
     if stage == "ocr":
-        name, model_id = algorithm_info(stage, canonical)
-        model = model_info(model_id)
-        return {"algorithm": canonical, "template": template, "display_name": name,
-                "params": {**params, "ocr_model_id": model_id},
-                "ocr_model": model.name, "ocr_sha256": model.sha256}
-    module = algorithm(stage, canonical)
-    binding = {"algorithm": canonical, "template": template, "params": deepcopy(params),
-               "display_name": algorithm_info(stage, canonical)[0],
-               "implementation_sha256": digest_file(Path(module.__file__))}
-    if stage == "characters":
-        model = model_info(params.get("ocr_model_id", DEFAULT_MODEL))
-        binding["ocr_model"], binding["ocr_sha256"] = model.name, model.sha256
-    return binding
+        params = {**params, "ocr_model_id": algorithm_info(stage, canonical)[1]}
+    return {"algorithm": canonical, "template": template, "params": deepcopy(params),
+            "display_name": algorithm_info(stage, canonical)[0], "version_locked": True, **version}
+
+
+def running_binding(stage, binding):
+    """校验绑定并记录实际运行的版本。"""
+    identity = binding["algorithm"]
+    version = _algorithm_version(stage, identity)
+    if stage != "ocr":
+        bound_algorithm(stage, binding, actual=version["implementation_sha256"])
+    if binding.get("version_locked") or binding.get("revision"):
+        _check_algorithm_version(stage, identity, binding, version)
+    return {**deepcopy(binding), **version}
+
+
+PAGE_BINDING_FIELDS = {"characters": "algorithm_binding", "ocr": "recognition_binding"}
+VERSION_FIELDS = ("implementation_sha256", "shared_implementation_sha256", "postprocess_version",
+                  "ocr_sha256", "ocr_pipeline")
+
+
+def binding_changed(stage, previous, current):
+    """比较实际影响结果的参数与可确认的版本，兼容缺少版本字段的旧记录。"""
+    old_id = previous.get("algorithm")
+    new_id = current.get("algorithm")
+    if LEGACY_ALGORITHM_ALIASES.get(old_id, old_id) != LEGACY_ALGORITHM_ALIASES.get(new_id, new_id):
+        return True
+    if stage == "ocr":
+        defaults = {"ocr_threshold": .50, "review_characters": ""}
+    elif stage == "characters":
+        defaults = {**dict.fromkeys(SEGMENTATION_ADJUSTMENTS, 1.0), "reading_order": "vertical_rl"}
+    else:
+        defaults = {}
+    old_params, new_params = previous.get("params", {}), current.get("params", {})
+    if any(old_params.get(key, default) != new_params.get(key, default) for key, default in defaults.items()):
+        return True
+    for key in VERSION_FIELDS:
+        old, new = previous.get(key), current.get(key)
+        if old is not None and new is not None:
+            if key == "implementation_sha256" and stage == "characters":
+                old = SEGMENTATION_LINE_ENDING_DIGESTS.get(old, old)
+                new = SEGMENTATION_LINE_ENDING_DIGESTS.get(new, new)
+            if old != new:
+                return True
+    return False
 
 
 def write_json(path, values):
@@ -335,6 +457,8 @@ def validate_spec(spec):
             or not 1 <= width <= 30000 or not 1 <= height <= 30000
             or width * height > 50_000_000):
         raise ValueError("字库图片规格超出支持范围。")
+    if spec.get("reading_order", "vertical_rl") not in ("vertical_rl", "horizontal_lr"):
+        raise ValueError("请选择有效的阅读顺序。")
 
 
 @dataclass
@@ -527,6 +651,16 @@ class LibraryProject:
     def save(self):
         write_json(self.metadata / "项目.json", self.data)
 
+    def set_reference_text(self, path):
+        """保存本字库启用的参考经文文件。"""
+        data = {**self.data}
+        if path:
+            data["reference_text"] = str(Path(path).resolve())
+        else:
+            data.pop("reference_text", None)
+        write_json(self.metadata / "项目.json", data)
+        self.data = data
+
     @classmethod
     def create(cls, libraries, name, source, recursive, spec, bindings, report, scan=None, *, begin_commit=None):
         name = validate_name(name)
@@ -617,7 +751,7 @@ class LibraryProject:
         overrides = dict(self.data.get("cleanup_overrides", {}))
         if identity is None:
             overrides.pop(original.name, None)
-        elif self.cleanup_binding(original)["algorithm"] != identity:
+        elif overrides.get(original.name, {}).get("algorithm") != identity:
             overrides[original.name] = published_binding("cleanup", identity, "单张抠图参数",
                                                          algorithm_parameters("cleanup", identity))
         data = {**self.data, "cleanup_overrides": overrides}
@@ -649,26 +783,58 @@ class LibraryProject:
         for stage, selection in bindings.items():
             old = updated_bindings[stage]
             identity, template, params = selection["algorithm"], selection["template"], selection["params"]
-            if stage == "ocr":
-                updated_bindings[stage] = published_binding(stage, identity, template, params)
-                continue
-            if identity == old["algorithm"]:
+            if identity == old["algorithm"] and not selection.get("refresh_version"):
                 updated_bindings[stage] = {**old, "template": template, "params": deepcopy(params)}
-                if stage == "characters":
-                    model = model_info(params.get("ocr_model_id", DEFAULT_MODEL))
-                    updated_bindings[stage].update(ocr_model=model.name, ocr_sha256=model.sha256)
             else:
                 updated_bindings[stage] = published_binding(stage, identity, template, params)
-        settings = {**self.data, "name": name, "spec": {**self.spec, **spec}, "bindings": updated_bindings}
+        previous = deepcopy(self.data.get("previous_bindings", {}))
+        for stage in PAGE_BINDING_FIELDS:
+            old = self.data["bindings"][stage]
+            if binding_changed(stage, old, updated_bindings[stage]):
+                previous.setdefault(stage, []).append(old)
+        settings = {**self.data, "name": name, "spec": {**self.spec, **spec}, "bindings": updated_bindings,
+                    "previous_bindings": previous}
         write_json(self.metadata / "项目.json", settings)
         self.data = settings
+
+    def page_binding(self, stage, record=None):
+        """使用已保存的单页覆盖，否则使用字库当前默认配置。"""
+        saved = (record or {}).get(PAGE_BINDING_FIELDS[stage]) or {}
+        default = self.data["bindings"][stage]
+        if saved.get("scope") == "page":
+            selected = saved
+        elif (saved.get("algorithm") and "scope" not in saved
+                and LEGACY_ALGORITHM_ALIASES.get(saved["algorithm"], saved["algorithm"])
+                != LEGACY_ALGORITHM_ALIASES.get(default.get("algorithm"), default.get("algorithm"))
+                and all(binding_changed(stage, saved, previous)
+                        for previous in self.data.get("previous_bindings", {}).get(stage, []))):
+            selected = {**saved, "scope": "page"}
+        else:
+            selected = default
+        if stage == "characters" and "reading_order" in self.spec:
+            return {**selected, "params": {**selected["params"], "reading_order": self.reading_order}}
+        return selected
+
+    def extraction_updates(self, record):
+        """返回需要重新处理的阶段，保留原有审核和导出结果。"""
+        if not record or not record.get("analyzed", True):
+            return []
+        return [stage for stage, field in PAGE_BINDING_FIELDS.items()
+                if (saved := record.get(field)) and binding_changed(stage, saved, self.page_binding(stage, record))]
 
     def character_parameters(self):
         binding = self.data["bindings"]["characters"]
         return {**DEFAULT_SETTINGS, **binding["params"], **self.data["bindings"]["ocr"]["params"],
+                "reading_order": self.reading_order,
                 "format": self.spec["format"], "dpi": self.spec["dpi"],
                 "use_output_dpi": True, "fallback_dpi": self.spec["dpi"],
                 "allow_missing_dpi": True, "white_background": self.spec.get("white", False)}
+
+    @property
+    def reading_order(self):
+        """优先使用字库规格，兼容旧字库中保存在分字参数里的阅读顺序。"""
+        legacy = self.data["bindings"]["characters"]["params"].get("reading_order", "vertical_rl")
+        return self.spec.get("reading_order", legacy)
 
     def result_path(self, original):
         return self.initialized / f"{original.stem}.png"
@@ -681,12 +847,16 @@ class LibraryProject:
         return legacy if legacy.is_file() else result
 
     def review_initialized(self, original):
+        if original not in self.originals:
+            raise ValueError("所选图片不属于当前字库。")
         result = self.existing_result_path(original)
+        if not result.is_file():
+            raise ValueError("请先保存初始化结果，再确认审核。")
         record = self.cleanup_record(original)
-        if not record or record.get("result") != fingerprint(result):
-            record = {**self.cleanup_provenance(self.cleanup_parameters(original), original),
-                      "source": fingerprint(original), "result": fingerprint(result)}
-        write_json(self.metadata / "初始化记录" / f"{original.name}.json", {**record, "reviewed": True})
+        # 审核保留处理来源和算法信息，旧结果仍可显示对应提示。
+        write_json(self.metadata / "初始化记录" / f"{original.name}.json",
+                   {**record, "source": record.get("source", fingerprint(original)),
+                    "result": fingerprint(result), "reviewed": True})
 
     def remove_original(self, original):
         if original not in self.originals:
@@ -742,8 +912,9 @@ class LibraryProject:
             return "待审核"
         state = "已审核" if saved.get("reviewed") else "待审核"
         active = self.cleanup_provenance(self.cleanup_parameters(original), original)
-        if (saved.get("source") != fingerprint(original) or saved.get("algorithm") != active["algorithm"]
-                or saved.get("params_hash") != active["params_hash"]):
+        if (saved.get("source") != fingerprint(original)
+                or saved.get("algorithm") and (binding_changed("cleanup", saved, active)
+                                                 or saved.get("params_hash") != active["params_hash"])):
             state += " · 旧结果"
         return state
 
@@ -811,35 +982,65 @@ class LibraryProject:
                 raise
         return destination
 
-    def cleanup_provenance(self, params, original=None):
+    def cleanup_provenance(self, params, original=None, *, executed=False):
         binding = self.cleanup_binding(original)
-        return {"algorithm": binding["algorithm"], "template": binding["template"],
-                "implementation_sha256": binding.get("implementation_sha256"),
+        if executed:
+            binding = running_binding("cleanup", binding)
+        return {**{key: value for key, value in binding.items() if key != "params"},
                 "parameters": deepcopy(params), "params_hash": digest_parameters(params)}
 
     def glyphs(self, issues=None):
         corrections = self.glyph_label_corrections()
+        directory = self.characters
+        has_history = issues is not None and (directory / ".imagelab-review").is_dir()
         for page in self.cleanup_inputs():
-            record = load_record(self.characters, page)
-            if not record:
-                if issues is not None and self.review_has_history(page):
-                    issues.append(f"{self.initialized_page(page).name} · 初始化图已更新，请重新分字")
+            try:
+                record = load_record(directory, page)
+                if record is not None:
+                    regions, exports = record.get("regions"), record.get("exports")
+                    binding = record.get("algorithm_binding", {})
+                    params = binding.get("params", {}) if isinstance(binding, dict) else None
+                    if not isinstance(regions, list) or not isinstance(exports, dict) or not isinstance(params, dict):
+                        raise ValueError("校对记录结构有误。")
+            except (OSError, ValueError) as exc:
+                if issues is not None:
+                    issues.append(f"{page.name} · 校对记录无法读取：{exc}")
                 continue
-            params = record.get("algorithm_binding", {}).get("params", {})
-            for sequence, region in enumerate(record["regions"], 1):
-                entry = record["exports"].get(region["uid"], {})
+            if not record:
+                if has_history and self.review_has_history(page):
+                    issues.append(f"{page.name} · 初始化图已更新，请重新分字")
+                continue
+            page_name = self.initialized_page(page).name
+            folder = directory / page.stem
+            margin = params.get("margin_percent", 10)
+            for sequence, region in enumerate(regions, 1):
+                if not isinstance(region, dict) or not all(isinstance(region.get(key), str)
+                                                            for key in ("uid", "label", "status")):
+                    if issues is not None:
+                        issues.append(f"{page_name} · 第 {sequence} 字的校对记录有误")
+                    continue
+                uid, label = region["uid"], region["label"]
+                entry = exports.get(uid, {})
+                if not isinstance(entry, dict) or not isinstance(entry.get("name", ""), str):
+                    if issues is not None:
+                        issues.append(f"{page_name} · 第 {sequence} 字的导出记录有误")
+                    continue
                 name = entry.get("name", "")
                 if not name:
                     continue
-                path = self.characters / page.stem / name
+                path = folder / name
                 expected = entry.get("file_fingerprint")
-                if Path(name).name == name and path.is_file() and fingerprint(path) == expected:
-                    uid, label = region["uid"], region["label"]
+                try:
+                    source = path.stat() if Path(name).name == name else None
+                except (OSError, ValueError):
+                    source = None
+                if (source and S_ISREG(source.st_mode)
+                        and {"size": source.st_size, "mtime_ns": source.st_mtime_ns} == expected):
                     correction = corrections.get(uid, {})
                     corrected = correction.get("label") if (correction.get("source") == expected
                         and correction.get("original") == label) else None
-                    yield Glyph(uid, corrected or label, self.initialized_page(page).name,
-                                path, region["status"], params.get("margin_percent", 10), expected, sequence,
+                    yield Glyph(uid, corrected or label, page_name,
+                                path, region["status"], margin, expected, sequence,
                                 label if corrected and corrected != label else None)
                 elif issues is not None:
                     issues.append(f"{name} · 单字图片缺失或已修改，请更新单字导出")
@@ -877,20 +1078,39 @@ class LibraryProject:
         reviewed = decision.get("label_revisions", {})
         return all(corrections.get(uid, {}).get("revision") == reviewed.get(uid) for uid in members)
 
-    def duplicate_excluded_uids(self):
-        """返回重复字形检查中已经确认剔除的字形编号。"""
+    def duplicate_decisions(self):
+        """读取查重决定；损坏的记录不能当成空白记录覆盖。"""
         path = self.metadata / "重复字形检查.json"
-        if not path.is_file():
-            return set()
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            raise ValueError("重复字形检查记录无法读取，请恢复记录后再继续。") from exc
+        groups = data.get("groups") if isinstance(data, dict) else None
+        if not isinstance(groups, dict) or any(not isinstance(item, dict) for item in groups.values()):
+            raise ValueError("重复字形检查记录格式有误，请恢复记录后再继续。")
+        for item in groups.values():
+            excluded = item.get("excluded_uids", [])
+            if (not isinstance(excluded, list) or any(not isinstance(uid, str) for uid in excluded)
+                    or not isinstance(item.get("label_revisions", {}), dict)
+                    or "near_sources" in item and (not isinstance(item["near_sources"], dict)
+                        or any(not isinstance(source, dict) or not isinstance(source.get("path"), str)
+                               or not isinstance(source.get("stamp"), dict)
+                               for source in item["near_sources"].values()))):
+                raise ValueError("重复字形检查记录格式有误，请恢复记录后再继续。")
+        return groups
+
+    def duplicate_excluded_uids(self):
+        """返回重复字形检查中已经确认剔除的字形编号。"""
+        groups = self.duplicate_decisions()
+        if not groups:
             return set()
         corrections = self.glyph_label_corrections()
         exact_excluded, near_excluded, near_reviewed = set(), set(), set()
         directory = self.characters
         # 同一组有新确认时，以最新的整组选择为准，仍保留原有精确查重记录。
-        for decision in reversed(list(data.get("groups", {}).values())):
+        for decision in reversed(list(groups.values())):
             status = decision.get("status")
             if status not in ("confirmed", "keep_all"):
                 continue
@@ -914,18 +1134,30 @@ class LibraryProject:
         return (exact_excluded - near_reviewed) | near_excluded
 
     def analyze(self, source, order, report, cancelled, binding=None, recognition=None):
-        binding = binding or self.data["bindings"]["characters"]
-        implementation = bound_algorithm("characters", binding)
+        binding = running_binding("characters", binding or self.data["bindings"]["characters"])
+        implementation = algorithm("characters", binding["algorithm"])
         keep_low_candidates = recognition is not None
-        recognition = recognition or self.data["bindings"]["ocr"]
+        recognition = running_binding("ocr", recognition or self.data["bindings"]["ocr"])
         ocr_params = recognition["params"]
         image, record = analyze_page(source, order, report, cancelled, implementation,
                                      ocr_params.get("ocr_threshold", .50),
                                      segmentation_params=binding["params"],
                                      ocr_model_id=ocr_params.get("ocr_model_id", DEFAULT_MODEL),
-                                     keep_low_candidates=keep_low_candidates)
-        record["algorithm_binding"] = deepcopy(binding)
-        record["recognition_binding"] = deepcopy(recognition)
+                                     keep_low_candidates=keep_low_candidates,
+                                     **({"review_characters": ocr_params["review_characters"]}
+                                        if ocr_params.get("review_characters") else {}))
+        record["algorithm_binding"] = {"scope": "library", **binding}
+        record["recognition_binding"] = {"scope": "library", **recognition}
+        record["regions"] = ordered_character_records(record)
+        return image, record
+
+    def extract_page(self, source, order, report, cancelled, binding=None):
+        """执行当前分字算法，保存阶段由调用方提交单字图片与记录。"""
+        binding = running_binding("characters", binding or self.data["bindings"]["characters"])
+        implementation = algorithm("characters", binding["algorithm"])
+        image, record = analyze_page(source, order, report, cancelled, implementation,
+                                     segmentation_params=binding["params"], recognize=False)
+        record["algorithm_binding"] = {"scope": "library", **binding}
         record["regions"] = ordered_character_records(record)
         return image, record
 
@@ -951,6 +1183,8 @@ class LibraryProject:
         path = self.metadata / "统一记录" / f"{glyph.uid}.json"
         if path.is_file():
             record = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(record, dict) or "source" not in record:
+                raise ValueError("统一字形记录格式有误。")
             if record["source"] == fingerprint(glyph.path):
                 return record
         return {}
@@ -964,12 +1198,46 @@ class LibraryProject:
         return None
 
     def save_coordinated(self, glyph, pixels, transform, grid):
+        """暂存图片并保留上一版，直到统一记录写入成功。"""
         source = fingerprint(glyph.path)
         if glyph.file_fingerprint and source != glyph.file_fingerprint:
             raise ValueError(f"单字图片已改变：{glyph.path.name}")
         target = self.coordinated / f"{glyph.uid}.png"
-        export_image(pixels, target, "png", dpi=(self.spec["dpi"],) * 2)
-        record = {"source": source, "output": fingerprint(target), "transform": transform, "grid": list(grid)}
-        if "quad" in transform or transform.get("layout") == 2:
-            record["canvas"] = list(pixels.size)
-        write_json(self.metadata / "统一记录" / f"{glyph.uid}.json", record)
+        record_path = self.metadata / "统一记录" / f"{glyph.uid}.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".统一保存-", dir=target.parent) as folder:
+            staged = Path(folder) / target.name
+            export_image(pixels, staged, "png", dpi=(self.spec["dpi"],) * 2)
+            record = {"source": source, "output": fingerprint(staged), "transform": transform, "grid": list(grid)}
+            if "quad" in transform or transform.get("layout") == 2:
+                record["canvas"] = list(pixels.size)
+            pending_record = Path(folder) / "统一记录.json"
+            write_json(pending_record, record)
+            record_path.parent.mkdir(parents=True, exist_ok=True)
+            if fingerprint(glyph.path) != source:
+                raise ValueError(f"单字图片在保存期间已改变：{glyph.path.name}")
+            backup = target.with_name(f".{target.stem}-{uuid4().hex}.备份.tmp")
+            backed_up = target.is_file()
+            if backed_up:
+                try:
+                    os.link(target, backup)
+                except OSError:
+                    shutil.copy2(target, backup)
+            try:
+                staged.replace(target)
+            except OSError:
+                backup.unlink(missing_ok=True)
+                raise
+            try:
+                pending_record.replace(record_path)
+            except OSError:
+                try:
+                    if backed_up:
+                        backup.replace(target)
+                    else:
+                        target.unlink()
+                except OSError as rollback_error:
+                    recovery = f"旧图片备份位于 {backup}" if backed_up else f"请核对 {target}"
+                    raise OSError(f"统一字形保存失败，恢复未完成。{recovery}") from rollback_error
+                raise
+            backup.unlink(missing_ok=True)

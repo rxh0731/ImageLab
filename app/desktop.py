@@ -11,15 +11,17 @@ from collections import OrderedDict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from dataclasses import replace
+from hashlib import sha256
 from math import ceil, floor
 from pathlib import Path
 from threading import Event
+from uuid import uuid4
 
 from PIL import Image
 import numpy as np
-from PySide6.QtCore import (QEvent, QEventLoop, QItemSelectionModel, QLibraryInfo, QPointF, QRectF, QSize, QThread,
+from PySide6.QtCore import (QEvent, QEventLoop, QItemSelectionModel, QLibraryInfo, QPoint, QPointF, QRectF, QSize, QThread,
                             QTimer, QTranslator, Qt, Signal, Slot)
-from PySide6.QtGui import QBrush, QColor, QCursor, QFont, QIcon, QImage, QKeyEvent, QKeySequence, QMouseEvent, QPainter, QPainterPath, QPainterPathStroker, QPen, QPixmap, QPolygonF, QTransform, QWheelEvent
+from PySide6.QtGui import QBrush, QColor, QCursor, QFont, QIcon, QImage, QKeyEvent, QKeySequence, QMouseEvent, QPainter, QPen, QPixmap, QPolygonF, QWheelEvent
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -50,7 +52,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .widgets import NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox, alt_wheel_is_active
+from .widgets import NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox, PageJumpSpinBox, alt_wheel_is_active
 from .layout_widgets import PagedCharacterList, PagedTable, TaskProgressLine
 from .character_order import number_character_regions
 from .reference_text import REVIEW_STATES
@@ -58,8 +60,9 @@ from .processing import process_image
 from .exporting import export_image, output_path, read_dpi, read_text_image, LAYERED_FORMATS, TIFF_LAYER_TAG
 from .segmentation import (CharacterRegion, crop_character, export_character_regions,
                            recognize_regions, safe_label, segment_characters, trim_character_transparency)
-from .ocr import ENGINE_NAME, get_recognizer
+from .ocr import ENGINE_NAME, get_recognizer, is_single_cjk
 from .timing import write_timing
+from .diagnostics import diagnostic_event
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -280,25 +283,25 @@ def build_preview_panel(view: ImageView, filename: PreviewFilenameLabel, control
 def fit_view_icon() -> QIcon:
     """绘制预览窗口共用的适合窗口图标。"""
     icon = QPixmap(48, 48)
-    icon.setDevicePixelRatio(2)
     icon.fill(Qt.GlobalColor.transparent)
     with QPainter(icon) as painter:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         pen = QPen(QColor("#e6e9ed"))
-        pen.setWidthF(1.5)
+        pen.setWidthF(2.5)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         painter.setPen(pen)
-        for x, dx in ((3, 5), (21, -5)):
-            for y, dy in ((3, 5), (21, -5)):
+        for x, dx in ((5, 9), (43, -9)):
+            for y, dy in ((5, 9), (43, -9)):
                 painter.drawLine(x, y, x + dx, y)
                 painter.drawLine(x, y, x, y + dy)
-        painter.drawRect(QRectF(7, 8.5, 10, 7))
+        painter.drawRect(QRectF(15, 17, 18, 14))
     return QIcon(icon)
 
 
 class ImageView(QWidget):
     high_res_status = Signal(str)
     high_res_finished = Signal()
+    high_res_replaced = Signal()
     zoomed_in = Signal()
     view_changed = Signal(float, QPointF)
     erase_stroke = Signal(QPointF, QPointF)
@@ -329,7 +332,7 @@ class ImageView(QWidget):
         self._space_down = False
         self._high_res_source: Path | None = None
         self._high_res_loader: ImageLoadWorker | None = None
-        self.erase_paths: list[QPainterPath] = []
+        self.preview_uses_reduction = False
         self._cursor_position = QPointF(-1000, -1000)
         self._loaders: list[QThread] = []
         self._loading_angle = 0
@@ -356,7 +359,7 @@ class ImageView(QWidget):
 
     def set_preview_image(self, image: QImage, high_res_source: Path | None = None) -> None:
         self.set_loading(False)
-        self.erase_paths.clear()
+        self.preview_uses_reduction = False
         self.pixmap = QPixmap.fromImage(image) if not image.isNull() else QPixmap()
         if not self.pixmap.isNull():
             self.source_size = (self.pixmap.width(), self.pixmap.height())
@@ -366,7 +369,6 @@ class ImageView(QWidget):
         self.update()
 
     def clear_image(self) -> None:
-        self.erase_paths.clear()
         self.pixmap = QPixmap()
         self._high_res_source = None
         self._high_res_loader = None
@@ -435,6 +437,8 @@ class ImageView(QWidget):
             self._high_res_failed("高清原图无法创建显示缓存")
             return
         self.pixmap = pixmap
+        self.preview_uses_reduction = True
+        self.high_res_replaced.emit()
         self.high_res_status.emit(f"高清{self.title}已载入（{pixmap.width()}×{pixmap.height()}）")
         self.update()
 
@@ -549,14 +553,6 @@ class ImageView(QWidget):
         rect = self._image_rect()
         painter.fillRect(rect, self._preview_background)
         painter.drawPixmap(rect, self.pixmap, QRectF(self.pixmap.rect()))
-        if self.erase_paths:
-            painter.save()
-            painter.setClipRect(rect)
-            transform = QTransform.fromTranslate(rect.left(), rect.top())
-            transform.scale(rect.width() / self.source_size[0], rect.height() / self.source_size[1])
-            for path in self.erase_paths:
-                painter.fillPath(transform.map(path), self._preview_background)
-            painter.restore()
         if (self.eraser_target and not self._space_down and not self._panning
                 and (self._ctrl_down or self._erasing)
                 and self.rect().contains(self._cursor_position.toPoint())):
@@ -685,29 +681,52 @@ class ImageView(QWidget):
             return
         event.ignore()
 
-    def paint_eraser_preview(self, start: QPointF, end: QPointF) -> None:
+    def update_edited_pixels(self, image: Image.Image, boxes) -> None:
+        """从编辑图重采样变化区域，覆盖缓存的墨迹和透明度。"""
         if self.pixmap.isNull():
             return
-        rect = self._image_rect()
-        if rect.width() <= 0 or rect.height() <= 0:
-            return
-        if not self.erase_paths:
-            path = QPainterPath()
-            path.setFillRule(Qt.FillRule.WindingFill)
-            self.erase_paths.append(path)
-        centerline = QPainterPath(start)
-        centerline.lineTo(end)
-        stroker = QPainterPathStroker()
-        stroker.setWidth(self.eraser_size)
-        stroker.setCapStyle(Qt.PenCapStyle.RoundCap)
-        shape = stroker.createStroke(centerline)
-        if start == end:
-            shape.addEllipse(start, self.eraser_size / 2, self.eraser_size / 2)
-        transform = QTransform(self.source_size[0] / rect.width(), 0, 0,
-                               self.source_size[1] / rect.height(),
-                               -rect.left() * self.source_size[0] / rect.width(),
-                               -rect.top() * self.source_size[1] / rect.height())
-        self.erase_paths[-1].addPath(transform.map(shape))
+        width, height = self.pixmap.width(), self.pixmap.height()
+        factor = max(1, ceil(max(image.size) / max(width, height)))
+        if self.preview_uses_reduction and (ceil(image.width / factor), ceil(image.height / factor)) == (width, height):
+            scale_x = scale_y = factor
+            padding = 0
+        else:
+            scale_x, scale_y = image.width / width, image.height / height
+            factor = 1 if image.size == (width, height) else 0
+            # 缩略图的插值会影响到擦除范围以外的相邻像素。
+            padding = 0 if factor else 3
+        if not self.pixmap.hasAlphaChannel():
+            alpha_pixmap = QPixmap(self.pixmap.size())
+            alpha_pixmap.fill(Qt.GlobalColor.transparent)
+            with QPainter(alpha_pixmap) as painter:
+                painter.drawPixmap(0, 0, self.pixmap)
+            self.pixmap = alpha_pixmap
+        with QPainter(self.pixmap) as painter:
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            for left, top, right, bottom in boxes:
+                x0 = max(0, floor(left / scale_x) - padding)
+                y0 = max(0, floor(top / scale_y) - padding)
+                x1 = min(width, ceil(right / scale_x) + padding)
+                y1 = min(height, ceil(bottom / scale_y) + padding)
+                bounds = (x0 * scale_x, y0 * scale_y, min(image.width, x1 * scale_x),
+                          min(image.height, y1 * scale_y))
+                crop = (max(0, floor(bounds[0] - padding * scale_x)),
+                        max(0, floor(bounds[1] - padding * scale_y)),
+                        min(image.width, ceil(bounds[2] + padding * scale_x)),
+                        min(image.height, ceil(bounds[3] + padding * scale_y)))
+                with image.crop(crop) as region:
+                    target = (x1 - x0, y1 - y0)
+                    if factor:
+                        pixels = region.reduce(factor) if factor > 1 else region
+                    else:
+                        local = (bounds[0] - crop[0], bounds[1] - crop[1],
+                                 bounds[2] - crop[0], bounds[3] - crop[1])
+                        pixels = region.resize(target, Image.Resampling.LANCZOS, box=local)
+                    with pixels if pixels is not region else nullcontext(pixels):
+                        raw = pixels.tobytes()
+                        patch = QImage(raw, pixels.width, pixels.height, pixels.width * 4,
+                                       QImage.Format.Format_RGBA8888)
+                        painter.drawImage(x0, y0, patch)
         self.update()
 
     def leaveEvent(self, event) -> None:  # noqa: N802
@@ -931,6 +950,74 @@ class PreviewWorker(QThread):
             self.failed.emit(str(exc))
 
 
+def _page_preview_cache(source: Path, preserve_alpha: bool) -> Path:
+    stat = source.stat()
+    key = sha256(str(source).casefold().encode("utf-8")).hexdigest()[:20]
+    suffix = "png" if preserve_alpha else "jpg"
+    return PREVIEW_CACHE / "page" / f"{key}_{stat.st_size}_{stat.st_mtime_ns}.{suffix}"
+
+
+def _write_page_preview(cache: Path, preview: Image.Image, preserve_alpha: bool) -> None:
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    temporary = cache.with_suffix(f".{uuid4().hex}.tmp")
+    try:
+        if preserve_alpha:
+            preview.save(temporary, format="PNG", compress_level=3)
+        else:
+            preview.save(temporary, format="JPEG", quality=92)
+        temporary.replace(cache)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _cache_saved_page(path: Path, image: Image.Image) -> None:
+    """从已提交的文字像素建立预览，缓存失败时仍保留保存结果。"""
+    try:
+        with _preview_level(image, 2400, True) as preview:
+            _write_page_preview(_page_preview_cache(path, True), preview, True)
+    except (OSError, ValueError) as exc:
+        diagnostic_event("初始化预览缓存未保存", 图片=path, 错误=str(exc))
+
+
+class CleanupPreviewWorker(QThread):
+    """在后台读取当前页的一侧预览，并把可直接显示的图像交给界面。"""
+
+    completed = Signal(object, object, object)
+    failed = Signal(str)
+
+    def __init__(self, source: Path, side: str, generation: int, parent):
+        super().__init__(parent)
+        self.source, self.side, self.generation = source, side, generation
+
+    def run(self):
+        alpha = self.side == "result"
+        try:
+            cache = _page_preview_cache(self.source, alpha)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+                with _open_preview_image(self.source, False) as header:
+                    size = header.size
+                dpi = read_dpi(self.source)
+                preview = QImage(str(cache)) if cache.is_file() else QImage()
+                if preview.isNull() and not self.isInterruptionRequested():
+                    with _open_preview_image(self.source, alpha) as opened:
+                        with _preview_level(opened, 2400, alpha) as pixels:
+                            fmt = QImage.Format.Format_RGBA8888 if alpha else QImage.Format.Format_RGB888
+                            preview = QImage(pixels.tobytes(), pixels.width, pixels.height, pixels.width * len(pixels.getbands()), fmt).copy()
+                            if not self.isInterruptionRequested():
+                                self.completed.emit(preview, size, dpi)
+                                try:
+                                    _write_page_preview(cache, pixels, alpha)
+                                except (OSError, ValueError):
+                                    pass
+                                return
+            if not self.isInterruptionRequested():
+                self.completed.emit(preview, size, dpi)
+        except Exception as exc:
+            if not self.isInterruptionRequested():
+                self.failed.emit(str(exc))
+
+
 class OriginalThumbnailWorker(QThread):
     def __init__(self, source: Path, size: QSize, key: tuple, parent: QWidget) -> None:
         super().__init__(parent)
@@ -1089,6 +1176,7 @@ class BatchWorker(QThread):
         succeeded = 0
         skipped = 0
         failed: list[str] = []
+        saved_pages = []
         total = len(self.files)
         batch_started = time.perf_counter()
         try:
@@ -1096,6 +1184,7 @@ class BatchWorker(QThread):
                 for source, state, message, error in self._batch_results():
                     if state == "完成":
                         succeeded += 1
+                        saved_pages.append(source)
                     elif state == "已跳过":
                         skipped += 1
                     elif state == "失败":
@@ -1112,6 +1201,7 @@ class BatchWorker(QThread):
                 "succeeded": succeeded,
                 "skipped": skipped,
                 "failed": failed,
+                "saved_pages": saved_pages,
                 "cancelled": self.cancel_requested,
                 "elapsed_seconds": round(time.perf_counter() - batch_started, 2),
             })
@@ -1125,8 +1215,13 @@ class BatchWorker(QThread):
                 warnings.simplefilter("ignore", Image.DecompressionBombWarning)
                 with _open_preview_image(source, False) as original:
                     original_preview = _decode_preview(original, 1600, False), original.size, _read_dpi(source)
-                with _open_preview_image(result_path, True) as result:
-                    result_preview = _decode_preview(result, 1600, True), result.size, read_dpi(result_path)
+                result_cache = _page_preview_cache(result_path, True)
+                if result_cache.is_file():
+                    with Image.open(result_path) as result:
+                        result_preview = QImage(str(result_cache)), result.size, read_dpi(result_path)
+                else:
+                    with _open_preview_image(result_path, True) as result:
+                        result_preview = _decode_preview(result, 1600, True), result.size, read_dpi(result_path)
         except Exception as exc:
             self.item_progress.emit(100, f"{source.name}：已保存，预览载入失败（{exc}）")
             return
@@ -1230,15 +1325,18 @@ class BatchWorker(QThread):
         from .library_project import bound_algorithm
 
         implementation = bound_algorithm("cleanup", binding)
-        provenance = self.library.cleanup_provenance(params, source)
+        provenance = self.library.cleanup_provenance(params, source, executed=True)
+        started = time.perf_counter()
         saved = False
 
         def save_result(image, dpi):
             nonlocal saved
             if not self.cancel_requested:
-                self.library.save_initialized(source, image, dpi, provenance,
-                                              manual=False, overwrite=self.overwrite)
+                destination = self.library.save_initialized(source, image, dpi,
+                    {**provenance, "processing_seconds": round(time.perf_counter() - started, 3)},
+                    manual=False, overwrite=self.overwrite)
                 saved = True
+                _cache_saved_page(destination, image)
 
         inputs = (params["image_type"], params["mode"], params["keep_faint"])
         options = dict(params=params, generate_preview=False)
@@ -1391,6 +1489,8 @@ class RegionPreviewWidget(QWidget):
         preview.close()
         self.regions = regions
         self.region_numbers = []
+        self.editing_enabled = True
+        self.show_recognized_labels = True
         self.selected = -1
         self.selected_rows = set()
         self.zoom = 1.0
@@ -1413,6 +1513,7 @@ class RegionPreviewWidget(QWidget):
         self._loading_timer = QTimer(self, interval=40)
         self._loading_timer.timeout.connect(lambda: ImageView._advance_loading_indicator(self))
         self.confidence_threshold = None
+        self.segmentation_review_mode = False
         # 让内嵌工作台适配常见的 1080p 屏幕。
         # 画布随窗口伸缩，以免最小高度超过可用桌面。
         self.setMinimumSize(320, 280)
@@ -1554,6 +1655,23 @@ class RegionPreviewWidget(QWidget):
         self.pan += QRectF(self.rect()).center() - self._display_rect(index).center()
         self.update()
 
+    def ensure_region_visible(self, index: int, margin: float = 12) -> None:
+        """仅在字框超出窗口时做最小平移，不改变当前缩放比例。"""
+        if self.pixmap.isNull() or not 0 <= index < len(self.regions):
+            return
+        viewport = QRectF(self.rect()).adjusted(margin, margin, -margin, -margin)
+        region = self._display_rect(index)
+        offsets = []
+        for start, end, low, high in (
+                (region.left(), region.right(), viewport.left(), viewport.right()),
+                (region.top(), region.bottom(), viewport.top(), viewport.bottom())):
+            # 字框过大时保留窗口内已有的笔画，只在必要方向上平移。
+            minimum, maximum = sorted((low - start, high - end))
+            offsets.append(min(max(0.0, minimum), maximum))
+        if any(offsets):
+            self.pan += QPointF(*offsets)
+            self.update()
+
     def set_selected(self, index: int, rows=()) -> None:
         self.selected = index
         self.selected_rows = set(rows)
@@ -1646,6 +1764,8 @@ class RegionPreviewWidget(QWidget):
         for index in indexes:
             rect = self._display_rect(index, canvas)
             if rect.adjusted(-tolerance, -tolerance, tolerance, tolerance).contains(point):
+                if not self.editing_enabled:
+                    return index, None
                 near_left = abs(point.x() - rect.left()) <= tolerance
                 near_right = abs(point.x() - rect.right()) <= tolerance
                 near_top = abs(point.y() - rect.top()) <= tolerance
@@ -1749,7 +1869,7 @@ class RegionPreviewWidget(QWidget):
                     break
             event.accept()
             return
-        if self.boundary_mode == "polygon" and self.selected >= 0:
+        if self.editing_enabled and self.boundary_mode == "polygon" and self.selected >= 0:
             canvas = self._image_rect()
             index = self._polygon_hit(event.position(), canvas)
             if index >= 0:
@@ -1825,6 +1945,9 @@ class RegionPreviewWidget(QWidget):
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if not self.editing_enabled:
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton:
             if self._space_down or self._panning:
                 self.mousePressEvent(event)
@@ -1897,8 +2020,11 @@ class RegionPreviewWidget(QWidget):
                 color = QColor("#4da3ff")
             elif self.confidence_threshold is not None and region.ocr_pending:
                 color = QColor("#a6bdf5")
-            elif (region.status == "已确认" if self.confidence_threshold is None else
-                  region.recognition_score >= self.confidence_threshold and region.recognition_score > 0):
+            elif self.segmentation_review_mode:
+                color = QColor("#62c6a0" if region.segmentation_reviewed else "#f4a261")
+            elif self.confidence_threshold is None:
+                color = QColor("#62c6a0" if region.status == "已确认" else "#f4a261")
+            elif region.recognition_score >= self.confidence_threshold and region.recognition_score > 0:
                 color = QColor("#62c6a0")
             else:
                 color = QColor("#f4a261")
@@ -1926,7 +2052,7 @@ class RegionPreviewWidget(QWidget):
             if index < len(self.region_numbers) and rect.intersects(QRectF(self.rect())):
                 number = self.region_numbers[index]
                 label = str(getattr(region, "label", "") or "").strip()
-                if label and label != "未识别":
+                if self.show_recognized_labels and label and label != "未识别":
                     number = f"{number} {label}"
                 metrics = painter.fontMetrics()
                 badge = QRectF(rect.left() + 5, max(0, rect.top() - metrics.height() - 4),
@@ -1936,14 +2062,14 @@ class RegionPreviewWidget(QWidget):
                 painter.setPen(QColor("#f3f5f7"))
                 painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, number)
                 painter.setPen(Qt.PenStyle.NoPen)
-            if index == self.selected and not (region.boundary_mode == "polygon" and region.polygon):
+            if self.editing_enabled and index == self.selected and not (region.boundary_mode == "polygon" and region.polygon):
                 painter.setBrush(QColor("#dcecff"))
                 handle = 6.0
                 for point in (rect.topLeft(), rect.topRight(), rect.bottomLeft(), rect.bottomRight(),
                               QPointF(rect.center().x(), rect.top()), QPointF(rect.center().x(), rect.bottom()),
                               QPointF(rect.left(), rect.center().y()), QPointF(rect.right(), rect.center().y())):
                     painter.drawRect(QRectF(point.x() - handle / 2, point.y() - handle / 2, handle, handle))
-        if self.boundary_mode == "polygon" and self.selected >= 0 and self._polygon_points:
+        if self.editing_enabled and self.boundary_mode == "polygon" and self.selected >= 0 and self._polygon_points:
             groups = self._polygon_display_groups(canvas)
             painter.setPen(QPen(QColor("#4da3ff"), 3))
             painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -2132,6 +2258,8 @@ class CharacterReviewPanel(QWidget):
         left.addLayout(zoom_tools)
         left.addWidget(self.preview, 1)
         self.library_review_layout = False
+        self.extraction_only = False
+        self.order_manual = False
         self.region_list = None
         # 字库只使用右侧识别表，不创建另一份隐藏的缩略图列表。
         if not self.library_mode:
@@ -2249,10 +2377,20 @@ class CharacterReviewPanel(QWidget):
             bottom.addWidget(export)
         root.addLayout(bottom)
 
-    def arrange_library_review(self, filename, navigation, threshold):
+    def arrange_library_review(self, filename, navigation, threshold, *, stage="ocr", order_manual=False,
+                               save_button=None):
         self.library_review_layout = True
-        self.preview.confidence_threshold = threshold
+        self.extraction_only = stage == "extract"
+        if not hasattr(self, "extraction_filename"):
+            self.extraction_filename = lambda region, sequence: f"{self.source_stem}-{sequence:03d}.{self.output_format}"
+        self.order_manual = order_manual
+        self.preview.confidence_threshold = None if self.extraction_only else threshold
+        self.preview.segmentation_review_mode = self.extraction_only
+        self.preview.show_recognized_labels = not self.extraction_only
+        self.preview.editing_enabled = self.extraction_only
         self.preview.region_double_clicked.disconnect(self.toggle_region_status)
+        if self.extraction_only:
+            self.preview.region_double_clicked.connect(self._toggle_extraction_row_review)
         self.details_widget.hide()
         self.count_label.hide()
         if self.region_list is not None:
@@ -2264,32 +2402,65 @@ class CharacterReviewPanel(QWidget):
                 item.widget().hide()
         self.preview_column.removeItem(self.zoom_tools)
         self.preview_column.removeItem(self.region_tools)
-        toolbar = QGridLayout()
-        toolbar.setColumnStretch(0, 1)
-        toolbar.setColumnStretch(1, 1)
-        toolbar.setColumnStretch(2, 1)
-        toolbar.addLayout(self.region_tools, 0, 0)
-        toolbar.setColumnMinimumWidth(2, self.region_tools.minimumSize().width())
-        filename.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        toolbar.addWidget(filename, 0, 1)
         fit = QPushButton()
         fit.setIcon(fit_view_icon())
         fit.setIconSize(QSize(22, 22))
-        fit.setToolTip("适合窗口")
-        fit.setAccessibleName("适合窗口")
+        fit.setToolTip("重置视图" if self.extraction_only else "适合窗口")
+        fit.setAccessibleName(fit.toolTip())
         fit.clicked.connect(self.preview.fit_view)
-        toolbar.addWidget(fit, 0, 2, Qt.AlignmentFlag.AlignRight)
-        self.preview_column.insertLayout(0, toolbar)
-        self.preview_column.addWidget(navigation)
+        self.review_fit_button = fit
+        if self.extraction_only:
+            filename.hide()
+            fit.setFixedSize(40, 36)
+            if save_button is not None:
+                self.region_tools.insertSpacing(4, 18)
+                self.region_tools.insertWidget(5, save_button)
+            self.review_body.removeItem(self.preview_column)
+            self.preview_column.setParent(None)
+            self.preview_frame = QFrame(objectName="panel")
+            self.preview_frame.setLayout(self.preview_column)
+            self.preview_column.setContentsMargins(6, 6, 6, 6)
+            self.review_body.insertWidget(0, self.preview_frame, 3)
+            bottom_toolbar = QGridLayout()
+            bottom_toolbar.setContentsMargins(0, 0, 0, 0)
+            bottom_toolbar.setHorizontalSpacing(6)
+            bottom_toolbar.setColumnStretch(0, 1)
+            bottom_toolbar.setColumnStretch(2, 1)
+            # 两侧预留相同宽度，避免翻页控件将重置按钮挤离预览中心。
+            side_width = max(self.region_tools.minimumSize().width(), navigation.minimumSizeHint().width())
+            bottom_toolbar.setColumnMinimumWidth(0, side_width)
+            bottom_toolbar.setColumnMinimumWidth(2, side_width)
+            bottom_toolbar.addLayout(self.region_tools, 0, 0, Qt.AlignmentFlag.AlignLeft)
+            bottom_toolbar.addWidget(fit, 0, 1, Qt.AlignmentFlag.AlignCenter)
+            bottom_toolbar.addWidget(navigation, 0, 2, Qt.AlignmentFlag.AlignRight)
+            self.preview_column.addLayout(bottom_toolbar)
+        else:
+            toolbar = QGridLayout()
+            for column in range(3):
+                toolbar.setColumnStretch(column, 1)
+            toolbar.addLayout(self.region_tools, 0, 0)
+            toolbar.setColumnMinimumWidth(2, self.region_tools.minimumSize().width())
+            filename.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            filename.show()
+            toolbar.addWidget(filename, 0, 1)
+            toolbar.addWidget(fit, 0, 2, Qt.AlignmentFlag.AlignRight)
+            self.preview_column.insertLayout(0, toolbar)
+            self.preview_column.addWidget(navigation)
 
         self.result_widget = QWidget(objectName="contextPanel")
-        self.result_widget.setFixedWidth(268)
+        self.result_widget.setFixedWidth(284)
         side = QVBoxLayout(self.result_widget)
         side.setContentsMargins(6, 6, 6, 6)
         side.setSpacing(5)
         heading = QHBoxLayout()
-        heading.addWidget(QLabel("识别结果", objectName="libraryHeading"), 1)
+        heading.addWidget(QLabel("单字列表" if self.extraction_only else "识别结果", objectName="libraryHeading"), 1)
+        self.confirm_page_button = QPushButton("确认本页")
+        self.confirm_page_button.setToolTip("确认当前页全部有效文字，包含筛选隐藏的文字。")
+        self.confirm_page_button.clicked.connect(self.confirm_page_review)
+        heading.addWidget(self.confirm_page_button)
         side.addLayout(heading)
+        self.review_summary = QLabel(objectName="muted")
+        side.addWidget(self.review_summary)
         views = QHBoxLayout()
         self.reference_page_button = QPushButton("本页识别")
         self.reference_library_button = QPushButton("全库核对")
@@ -2311,12 +2482,21 @@ class CharacterReviewPanel(QWidget):
         side.setSpacing(5)
         self.confidence_filter = NoWheelComboBox()
         self.confidence_filter.addItems(["全部", "高置信", "低置信"])
-        side.addWidget(self.confidence_filter)
+        filters = QHBoxLayout()
+        self.review_filter = NoWheelComboBox()
+        for label, key in (("全部审核状态", "all"), ("待审核", "pending"),
+                           ("已审核", "reviewed"), ("待重识别", "ocr_pending")):
+            self.review_filter.addItem(label, key)
+        self.review_filter.currentIndexChanged.connect(self._filter_results)
+        filters.addWidget(self.review_filter, 1)
+        filters.addWidget(self.confidence_filter, 1)
+        side.addLayout(filters)
         self.reference_filter = NoWheelComboBox()
         self.reference_filter.addItem("全部核对结果", "all")
         self.reference_filter.addItem("疑似误识与待核对", "attention")
         for key, (label, _, _) in REVIEW_STATES.items():
-            self.reference_filter.addItem(label, key)
+            if key != "confirmed":
+                self.reference_filter.addItem(label, key)
         self.reference_filter.hide()
         self.reference_filter.currentIndexChanged.connect(self._filter_results)
         side.addWidget(self.reference_filter)
@@ -2326,13 +2506,13 @@ class CharacterReviewPanel(QWidget):
         self.reference_hint.hide()
         side.addWidget(self.reference_hint)
         self.result_table = CharacterResultTable(0, 3)
-        self.result_table.setHorizontalHeaderLabels(["编号", "单字", "识别"])
+        self.result_table.setHorizontalHeaderLabels(["审核/编号", "单字", "识别"])
         self.result_table.verticalHeader().hide()
         self.result_table.verticalHeader().setDefaultSectionSize(52)
         header = self.result_table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         header.setMinimumSectionSize(0)
-        self.result_table.setColumnWidth(0, 42)
+        self.result_table.setColumnWidth(0, 62)
         self.result_table.setColumnWidth(1, 39)
         self.result_table.setColumnWidth(2, 38)
         self.result_table.setIconSize(QSize(34, 34))
@@ -2341,6 +2521,13 @@ class CharacterReviewPanel(QWidget):
         self.result_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.result_table.itemSelectionChanged.connect(self._select_result_rows)
         self.result_table.cellClicked.connect(self._locate_clicked_result)
+        self.result_table.itemChanged.connect(self._review_check_changed)
+        self._result_thumbnail_timer = QTimer(self, singleShot=True, interval=20)
+        self._result_thumbnail_timer.timeout.connect(self._load_result_thumbnails)
+        scroll = self.result_table.verticalScrollBar()
+        scroll.valueChanged.connect(self._schedule_result_thumbnails)
+        scroll.rangeChanged.connect(self._schedule_result_thumbnails)
+        self.result_table.viewport().installEventFilter(self)
         self.confidence_filter.currentIndexChanged.connect(self._filter_results)
         side.addWidget(self.result_table, 1)
         reference_actions = QHBoxLayout()
@@ -2358,18 +2545,66 @@ class CharacterReviewPanel(QWidget):
         change_row.addWidget(self.pending_ocr_label, 1)
         change_row.addWidget(self.reread_button)
         side.addLayout(change_row)
+        self.review_feedback = QLabel(objectName="muted")
+        self.review_feedback.setWordWrap(True)
+        self.review_feedback.hide()
+        side.addWidget(self.review_feedback)
         self.review_body.addWidget(self.result_widget)
+        if self.extraction_only:
+            self.result_widget.setFixedWidth(236)
+            self.confirm_page_button.setText("通过审核")
+            self.confirm_page_button.setToolTip("确认当前页所有单字边界，确认后自动保存；不涉及 OCR 文字识别。")
+            self.result_table.setHorizontalHeaderLabels(["分字审核", "单字", "保存序号"])
+            self.result_table.setColumnWidth(2, 76)
+            self.confidence_filter.hide()
+            self.review_filter.hide()
+            self.reference_context.hide()
+            self.reference_keep.hide()
+            self.pending_ocr_label.hide()
+            self.reread_button.hide()
+            self.sequence_filename = QLabel(objectName="muted")
+            self.sequence_filename.setWordWrap(True)
+            side.addWidget(self.sequence_filename)
+            order_row = QHBoxLayout()
+            for title, delta in (("上移", -1), ("下移", 1)):
+                control = QPushButton(title)
+                control.clicked.connect(lambda _checked=False, step=delta: self.move_sequence(step))
+                order_row.addWidget(control)
+            side.addLayout(order_row)
+        else:
+            for control in (self.merge_button, self.split_button, self.delete_button, self.add_button):
+                control.hide()
         self.refresh_table()
+
+    def move_sequence(self, delta):
+        """调整单字保存顺序；重新编号后使用同一顺序保存和识别。"""
+        row = self.result_table.currentRow()
+        target = row + delta
+        if not 0 <= row < len(self.regions) or not 0 <= target < len(self.regions):
+            return
+        self._remember_review()
+        self.regions[row], self.regions[target] = self.regions[target], self.regions[row]
+        self.order_manual = True
+        self.refresh_table()
+        self.result_table.setCurrentCell(target, 0)
+        self.review_changed.emit()
 
     def _confidence(self, region):
         if region.ocr_pending:
             return "待重识别", "#a6bdf5"
+        review_characters = getattr(self, "review_characters", ())
+        if (review_characters and not region.manually_reviewed and is_single_cjk(region.label)
+                and region.label not in review_characters):
+            return "低置信筛选 · 字表外待核对", "#f4a261"
         score = region.recognition_score or 0.0
         if score > 0 and score >= self.preview.confidence_threshold:
             return f"高置信 {score:.2f}", "#62c6a0"
         return (f"低置信 {score:.2f}" if score > 0 else "低置信 · 无候选"), "#f4a261"
 
     def _filter_results(self):
+        if self.extraction_only:
+            self._schedule_result_thumbnails()
+            return
         mode = self.confidence_filter.currentIndex()
         key = self.reference_filter.currentData()
         table = self.result_table
@@ -2382,6 +2617,11 @@ class CharacterReviewPanel(QWidget):
             ref_state = self._reference_state(region)
             show = (key in ("all", ref_state) or key == "attention" and ref_state in ("suspect", "unknown")
                     if self.reference_enabled else mode in (0, group))
+            review_state = self.review_filter.currentData()
+            show = show and (review_state == "all"
+                             or review_state == "ocr_pending" and region.ocr_pending
+                             or review_state == "reviewed" and self._is_reviewed(region)
+                             or review_state == "pending" and not region.ocr_pending and not self._is_reviewed(region))
             table.setRowHidden(row, not show)
             if table.isRowHidden(row):
                 for column in range(table.columnCount()):
@@ -2396,7 +2636,12 @@ class CharacterReviewPanel(QWidget):
         self.pending_ocr_label.setText(f"{counts[0]} 个字框待重识别")
         self.pending_ocr_label.setVisible(bool(counts[0]))
         self.reread_button.setVisible(bool(counts[0]))
+        reviewed = sum(self._is_reviewed(region) for region in self.regions)
+        self.review_summary.setText(f"已审核 {reviewed} / {len(self.regions)}")
+        self.confirm_page_button.setEnabled(any(self._can_review(region) and not self._is_reviewed(region)
+                                               for region in self.regions))
         self._select_result_rows()
+        self._schedule_result_thumbnails()
 
     def _select_result_rows(self):
         table = self.result_table
@@ -2410,11 +2655,17 @@ class CharacterReviewPanel(QWidget):
         self.split_button.setEnabled(len(rows) == 1)
         self.delete_button.setEnabled(bool(rows))
         self._update_reference_context()
+        if self.extraction_only and rows:
+            row = table.currentRow() if table.currentRow() in rows else rows[0]
+            name = self.extraction_filename(self.regions[row], row + 1)
+            self.sequence_filename.setText(f"保存文件名\n{name}")
+        elif self.extraction_only:
+            self.sequence_filename.clear()
 
     def _locate_clicked_result(self, row, _column):
-        """只对普通单击居中，保留多选、筛选和画布调整时的视图位置。"""
+        """选中字框超出可视区域时才调整画布位置。"""
         if QApplication.keyboardModifiers() == Qt.KeyboardModifier.NoModifier:
-            self.preview.center_on_region(row)
+            self.preview.ensure_region_visible(row)
 
     def _edit_result(self, region, editor):
         if region.ocr_pending or not any(item is region for item in self.regions):
@@ -2422,14 +2673,122 @@ class CharacterReviewPanel(QWidget):
         label = editor.text().strip() or "未识别"
         if label == region.label:
             return
+        if label != "未识别" and not is_single_cjk(label):
+            editor.setText("" if region.label == "未识别" else region.label)
+            editor.setToolTip("请输入一个汉字，支持繁体字和异体字。")
+            self.review_feedback.setText("请输入一个汉字，支持繁体字和异体字。当前输入尚未提交。")
+            self.review_feedback.show()
+            return
+        self.review_feedback.hide()
         self._remember_review()
         region.label = label
         region.manually_reviewed = label != "未识别"
         region.status = "已确认" if region.manually_reviewed else "待校对"
+        self._refresh_review_checks()
+        self._refresh_reference_cells()
+        self._filter_results()
         self.review_changed.emit()
         self.preview.update()
 
+    @staticmethod
+    def _can_review(region):
+        return not region.ocr_pending and is_single_cjk(region.label)
+
+    @classmethod
+    def _is_reviewed(cls, region):
+        return region.manually_reviewed and cls._can_review(region)
+
+    def _refresh_review_checks(self):
+        """更新人工审核标记，保留当前输入框及其编辑焦点。"""
+        table = self.result_table
+        blocked = table.blockSignals(True)
+        for row, region in enumerate(self.regions):
+            item = table.item(row, 0)
+            if item is None:
+                continue
+            flags = item.flags() & ~Qt.ItemFlag.ItemIsEditable
+            if self._can_review(region):
+                flags |= Qt.ItemFlag.ItemIsUserCheckable
+            else:
+                flags &= ~Qt.ItemFlag.ItemIsUserCheckable
+            item.setFlags(flags)
+            item.setCheckState(Qt.CheckState.Checked if self._is_reviewed(region) else Qt.CheckState.Unchecked)
+            state = "待重识别" if region.ocr_pending else "已审核" if self._is_reviewed(region) else "待审核"
+            item.setToolTip(f"{state}。勾选表示已人工核对，取消勾选可恢复待审核。\n{self._confidence(region)[0]}")
+        table.blockSignals(blocked)
+
+    def _review_check_changed(self, item):
+        if self.extraction_only:
+            if item.column() != 0 or not 0 <= item.row() < len(self.regions):
+                return
+            reviewed = item.checkState() == Qt.CheckState.Checked
+            self.set_segmentation_review(item.row(), reviewed)
+            return
+        if item.column() != 0 or not 0 <= item.row() < len(self.regions):
+            return
+        region = self.regions[item.row()]
+        reviewed = item.checkState() == Qt.CheckState.Checked
+        if reviewed == self._is_reviewed(region):
+            return
+        if not self._can_review(region):
+            self._refresh_review_checks()
+            return
+        self.review_feedback.hide()
+        self._remember_review()
+        region.manually_reviewed = reviewed
+        score = region.recognition_score or 0.0
+        region.status = "已确认" if reviewed or score >= self.preview.confidence_threshold else "待校对"
+        self._refresh_review_checks()
+        self._refresh_reference_cells()
+        self._filter_results()
+        self.review_changed.emit()
+        self.preview.update()
+
+    def confirm_page_review(self):
+        """一次确认整页有效文字，筛选隐藏项也属于当前页。"""
+        if self.extraction_only:
+            self.confirm_segmentation_page()
+            return
+        row = self.result_table.currentRow()
+        if 0 <= row < len(self.regions):
+            self._edit_result(self.regions[row], self.result_table.cellWidget(row, 2))
+        targets = [region for region in self.regions if self._can_review(region) and not self._is_reviewed(region)]
+        invalid = [row for row, region in enumerate(self.regions) if not self._can_review(region)]
+        if not targets:
+            if invalid:
+                self.review_feedback.setText(f"有 {len(invalid)} 个空白、无效文字或待重识别项，请处理后审核。")
+                self.review_feedback.show()
+            return
+        hidden = sum(self.result_table.isRowHidden(row) for row in range(len(self.regions)))
+        if hidden and not ask_message(self, "确认本页", f"本次将确认当前页 {len(targets)} 个文字，"
+                                      f"范围包含筛选隐藏项。当前页共 {len(self.regions)} 个文字，"
+                                      f"其中 {hidden} 个被隐藏，是否继续？", "确认本页", "取消"):
+            return
+        self._remember_review()
+        for region in targets:
+            region.manually_reviewed = True
+            region.status = "已确认"
+        self.review_feedback.setText(f"已确认 {len(targets)} 个文字。" +
+                                     (f"另有 {len(invalid)} 个空白、无效文字或待重识别项，请处理后审核。" if invalid else ""))
+        self.review_feedback.show()
+        self._refresh_review_checks()
+        self._refresh_reference_cells()
+        self._filter_results()
+        self.review_changed.emit()
+        self.preview.update()
+        if invalid:
+            self.review_filter.setCurrentIndex(0)
+            self.confidence_filter.setCurrentIndex(0)
+            self.reference_filter.setCurrentIndex(0)
+            self.result_table.setCurrentCell(invalid[0], 0)
+            self.result_table.scrollToItem(self.result_table.item(invalid[0], 0))
+            self.preview.center_on_region(invalid[0])
+
     def _refresh_results(self):
+        if self.extraction_only:
+            self._refresh_extraction_results()
+            return
+        self.review_feedback.hide()
         table = self.result_table
         row_selected = self.preview.selected
         scroll = table.verticalScrollBar().value()
@@ -2445,7 +2804,7 @@ class CharacterReviewPanel(QWidget):
             number.setForeground(QColor(color))
             number.setToolTip(status)
             thumb = QTableWidgetItem()
-            thumb.setIcon(self._region_thumbnail_icon(region))
+            thumb.setBackground(QColor("white"))
             field = CharacterResultEdit("" if region.ocr_pending or region.label == "未识别" else region.label)
             field.setPlaceholderText("待重识别" if region.ocr_pending else "填写文字")
             field.setReadOnly(region.ocr_pending)
@@ -2456,11 +2815,12 @@ class CharacterReviewPanel(QWidget):
             field.editingFinished.connect(lambda r=region, e=field: self._edit_result(r, e))
             field.tab_requested.connect(lambda reverse, row=row: self._focus_result_editor(row, reverse))
             field.focused.connect(lambda idx=row: table.setCurrentCell(idx, 0))
-            field.locate_requested.connect(lambda idx=row: self.preview.center_on_region(idx))
+            field.locate_requested.connect(lambda idx=row: self.preview.ensure_region_visible(idx))
             field.undo_review_requested.connect(self.undo_review)
             table.setItem(row, 0, number)
             table.setItem(row, 1, thumb)
             table.setCellWidget(row, 2, field)
+        self._refresh_review_checks()
         self._refresh_reference_cells()
         self._filter_results()
         if 0 <= row_selected < table.rowCount() and not table.isRowHidden(row_selected):
@@ -2470,7 +2830,116 @@ class CharacterReviewPanel(QWidget):
         table.verticalScrollBar().setValue(scroll)
         self._select_result_rows()
 
+    def _refresh_extraction_results(self):
+        """分字工作区仅展示字形、阅读编号及落盘顺序。"""
+        table = self.result_table
+        selected = self.preview.selected
+        scroll = table.verticalScrollBar().value()
+        blocked = table.blockSignals(True)
+        table.setUpdatesEnabled(False)
+        table.setRowCount(0)
+        table.setColumnCount(3)
+        table.setRowCount(len(self.regions))
+        for row, region in enumerate(self.regions):
+            number = QTableWidgetItem(self.preview.region_numbers[row])
+            number.setData(Qt.ItemDataRole.UserRole, region.uid)
+            table.setItem(row, 0, number)
+            thumb = QTableWidgetItem()
+            thumb.setBackground(QColor("white"))
+            table.setItem(row, 1, thumb)
+            table.setItem(row, 2, QTableWidgetItem(f"{row + 1:03d}"))
+        table.blockSignals(blocked)
+        table.setUpdatesEnabled(True)
+        table.verticalScrollBar().setValue(scroll)
+        self._refresh_segmentation_checks()
+        reviewed = sum(region.segmentation_reviewed for region in self.regions)
+        self.review_summary.setText(f"分字已审核 {reviewed} / {len(self.regions)} · 勾选编号可逐字确认")
+        self.confirm_page_button.setEnabled(bool(self.regions) and reviewed < len(self.regions))
+        if table.rowCount():
+            table.setCurrentCell(min(max(selected, 0), table.rowCount() - 1), 0)
+        self._select_result_rows()
+        self._schedule_result_thumbnails()
+
+    def _refresh_segmentation_checks(self):
+        """更新单字提取列表中的分字审核勾选状态。"""
+        table = self.result_table
+        blocked = table.blockSignals(True)
+        for row, region in enumerate(self.regions):
+            item = table.item(row, 0)
+            if item is None:
+                continue
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if region.segmentation_reviewed else Qt.CheckState.Unchecked)
+            state = "分字已审核" if region.segmentation_reviewed else "分字待审核"
+            item.setForeground(QColor("#62c6a0" if region.segmentation_reviewed else "#f4a261"))
+            item.setToolTip(f"{state}。勾选表示已检查该字的分割边界，与 OCR 文字识别无关。")
+        table.blockSignals(blocked)
+
+    def _toggle_extraction_row_review(self, row, _column=0):
+        if self.extraction_only and 0 <= row < len(self.regions):
+            self.set_segmentation_review(row, not self.regions[row].segmentation_reviewed)
+
+    def set_segmentation_review(self, row, reviewed):
+        if not self.extraction_only or not 0 <= row < len(self.regions):
+            return
+        region = self.regions[row]
+        if region.segmentation_reviewed == reviewed:
+            return
+        self._remember_review()
+        region.segmentation_reviewed = reviewed
+        self._refresh_extraction_results()
+        self.preview.update()
+        self.review_feedback.setText("已将该字标记为分字已审核。" if reviewed else "已将该字恢复为分字待审核。")
+        self.review_feedback.show()
+        self.review_changed.emit()
+
+    def confirm_segmentation_page(self):
+        """确认当前页所有单字的分割边界，不修改 OCR 审核状态。"""
+        targets = [region for region in self.regions if not region.segmentation_reviewed]
+        if not targets:
+            return
+        self._remember_review()
+        for region in targets:
+            region.segmentation_reviewed = True
+        self._refresh_extraction_results()
+        self.preview.update()
+        self.review_feedback.setText(f"已确认当前页 {len(self.regions)} 个单字的分割结果。")
+        self.review_feedback.show()
+        self.review_changed.emit()
+
+    def eventFilter(self, watched, event):
+        if (hasattr(self, "result_table") and watched is self.result_table.viewport()
+                and event.type() in (QEvent.Type.Show, QEvent.Type.Resize)):
+            self._schedule_result_thumbnails()
+        return super().eventFilter(watched, event)
+
+    def _schedule_result_thumbnails(self, *_):
+        self._result_thumbnail_timer.start()
+
+    def _load_result_thumbnails(self):
+        """只生成识别表当前可见行的缩略图，保留原有编辑和定位行为。"""
+        table = self.result_table
+        viewport = table.viewport()
+        if not viewport.isVisible():
+            return
+        previous = -1
+        step = max(1, table.verticalHeader().minimumSectionSize())
+        for y in range(0, viewport.height() + step, step):
+            row = table.rowAt(min(y, viewport.height() - 1))
+            if row == previous or not 0 <= row < len(self.regions):
+                continue
+            previous = row
+            item = table.item(row, 1)
+            if item is None or not item.icon().isNull():
+                continue
+            try:
+                item.setIcon(self._region_thumbnail_icon(self.regions[row]))
+            except (OSError, ValueError):
+                item.setToolTip("无法载入单字预览")
+
     def set_reference_candidates(self, candidates, *, enabled, loading=False):
+        if self.extraction_only:
+            return
         self.reference_enabled = bool(enabled)
         self.reference_candidates = candidates if enabled else {}
         self.reference_loading = loading
@@ -2479,11 +2948,11 @@ class CharacterReviewPanel(QWidget):
             self._filter_results()
 
     def _reference_state(self, region):
-        if region.manually_reviewed and not region.ocr_pending:
-            return "confirmed"
         return self.reference_candidates.get(region.uid, {}).get("status", "unknown")
 
     def _update_reference_context(self):
+        if self.extraction_only:
+            return
         row = self.result_table.currentRow()
         region = self.regions[row] if self.reference_enabled and 0 <= row < len(self.regions) else None
         result = self.reference_candidates.get(region.uid, {}) if region else {}
@@ -2491,7 +2960,8 @@ class CharacterReviewPanel(QWidget):
         message = (result.get("excerpt") or result.get("reason", "")) if state != "confirmed" else ""
         self.reference_context.setText(message)
         self.reference_context.setVisible(bool(message))
-        self.reference_keep.setVisible(bool(region and not region.ocr_pending and region.label != "未识别"
+        self.reference_keep.setVisible(bool(region and not region.manually_reviewed
+                                            and not region.ocr_pending and region.label != "未识别"
                                             and state in ("variant", "simplified", "suspect", "unknown")))
 
     def _keep_reference_original(self):
@@ -2504,6 +2974,9 @@ class CharacterReviewPanel(QWidget):
         self._remember_review()
         region.manually_reviewed = True
         region.status = "已确认"
+        self._refresh_review_checks()
+        self._refresh_reference_cells()
+        self._filter_results()
         self.review_changed.emit()
         self.preview.update()
 
@@ -2513,11 +2986,11 @@ class CharacterReviewPanel(QWidget):
         columns = 5 if self.reference_enabled else 3
         if table.columnCount() != columns:
             table.setColumnCount(columns)
-            headers = ["编号", "单字", "识别"]
+            headers = ["审核/编号", "单字", "识别"]
             if self.reference_enabled:
                 headers.extend(("候选", "核对状态"))
                 table.setColumnWidth(3, 38)
-                table.setColumnWidth(4, 76)
+                table.setColumnWidth(4, 68)
             table.setHorizontalHeaderLabels(headers)
         self.reference_hint.setVisible(self.reference_enabled)
         self.reference_page_button.setVisible(self.reference_enabled)
@@ -2547,7 +3020,7 @@ class CharacterReviewPanel(QWidget):
             if candidate:
                 status.setToolTip(candidate.get("reason", candidate.get("excerpt", label)))
             table.setItem(row, 4, status)
-            if not candidate or not candidate.get("character") or region.ocr_pending or region.manually_reviewed:
+            if not candidate or not candidate.get("character") or region.ocr_pending:
                 if table.cellWidget(row, 3) is not None:
                     table.removeCellWidget(row, 3)
                 continue
@@ -2571,7 +3044,16 @@ class CharacterReviewPanel(QWidget):
         if region.ocr_pending or editor.isReadOnly() or not any(item is region for item in self.regions):
             return
         editor.setText(character)
+        unchanged = region.label == character
         self._edit_result(region, editor)
+        if unchanged and self._can_review(region) and not region.manually_reviewed:
+            self._remember_review()
+            region.manually_reviewed = True
+            region.status = "已确认"
+            self._refresh_review_checks()
+            self._refresh_reference_cells()
+            self._filter_results()
+            self.review_changed.emit()
         row = next((index for index, item in enumerate(self.regions) if item is region), -1)
         current_editor = self.result_table.cellWidget(row, 2) if row >= 0 else None
         if current_editor is not None:
@@ -2602,12 +3084,12 @@ class CharacterReviewPanel(QWidget):
             region.manually_reviewed = False
 
     def _remember_review(self) -> None:
-        self._review_undo.append([replace(region) for region in self.regions])
+        self._review_undo.append(([replace(region) for region in self.regions], self.order_manual))
         self._review_undo = self._review_undo[-30:]
 
     def undo_review(self) -> None:
         if self._review_undo:
-            self.regions = self._review_undo.pop()
+            self.regions, self.order_manual = self._review_undo.pop()
             self.refresh_table()
             self.review_changed.emit()
 
@@ -2635,10 +3117,14 @@ class CharacterReviewPanel(QWidget):
         if cached and cached[0] == key:
             return QIcon(cached[1])
         path = self._thumbnail_paths.get(region.uid)
-        if path and Path(path).exists() and key[:4] == self._thumbnail_boxes.get(region.uid):
-            with Image.open(path) as saved:
-                crop = saved.convert("RGBA")
-        else:
+        crop = None
+        if path and key[:4] == self._thumbnail_boxes.get(region.uid):
+            try:
+                with Image.open(path) as saved:
+                    crop = saved.convert("RGBA")
+            except (OSError, ValueError):
+                pass
+        if crop is None:
             with crop_character(self.image, region, 0) as source_crop:
                 crop = trim_character_transparency(source_crop, 10)
         with crop:
@@ -2657,8 +3143,10 @@ class CharacterReviewPanel(QWidget):
             item = table.item(table.currentRow(), 0)
             selected_uid = item.data(Qt.ItemDataRole.UserRole) if item else None
             numbered = number_character_regions(self.regions, self.reading_order)
-            self.regions = [region for region, _ in numbered]
-            self.preview.region_numbers = [code for _, code in numbered]
+            if not self.order_manual:
+                self.regions = [region for region, _ in numbered]
+            codes = {region.uid: code for region, code in numbered}
+            self.preview.region_numbers = [codes[region.uid] for region in self.regions]
             self.preview.selected = next((row for row, region in enumerate(self.regions)
                                           if region.uid == selected_uid), -1)
             self.preview.set_regions(self.regions)
@@ -2785,10 +3273,11 @@ class CharacterReviewPanel(QWidget):
     def _preview_region_edit_finished(self, row: int) -> None:
         # 松开鼠标后再重建缩略图，让列表反映最终边界并保持拖动流畅。
         if 0 <= row < len(self.regions):
-            if self.library_review_layout and self._review_undo and self.regions[row] == self._review_undo[-1][row]:
+            if (self.library_review_layout and self._review_undo
+                    and self.regions[row] == self._review_undo[-1][0][row]):
                 self._review_undo.pop()
                 return
-            self.regions[row].manually_reviewed = True
+            self.regions[row].segmentation_reviewed = False
             self.regions[row].boundary_edited = True
             self.mark_region_for_ocr(self.regions[row])
             self._thumbnail_paths.pop(self.regions[row].uid, None)
@@ -2984,6 +3473,8 @@ class CharacterReviewPanel(QWidget):
 
 
 class MainWindow(QMainWindow):
+    _EDIT_TILE_SIZE = 512
+
     def __init__(self, project_mode=False) -> None:
         super().__init__()
         self.setWindowTitle("ImageLab · 文献图像工作台")
@@ -2997,8 +3488,17 @@ class MainWindow(QMainWindow):
         self.result: dict | None = None
         self.current_result_dir: Path | None = None
         self.current_saved = False
+        self._saving_current = False
         self.worker: ProcessWorker | None = None
         self.preview_worker: PreviewWorker | None = None
+        self._cleanup_preview_workers = {}
+        self._cleanup_preview_pending = {}
+        self._cleanup_preview_generation = 0
+        self._cleanup_preview_waiting = set()
+        self._cleanup_positions = {}
+        self._cleanup_list_key = None
+        self._cleanup_pending_view = None
+        self._workspace_positions = self._read_workspace_positions()
         self.batch_worker: BatchWorker | None = None
         self._batch_preview_displayed = False
         self._syncing_views = False
@@ -3011,11 +3511,15 @@ class MainWindow(QMainWindow):
         self.export_worker: ExportWorker | None = None
         self.character_worker: CharacterExtractionWorker | None = None
         self._edit_loaders: list[EditImageLoadWorker] = []
+        self._edit_prefetch = QTimer(self, interval=250, singleShot=True)
+        self._edit_prefetch.timeout.connect(self._prefetch_edit_image)
         self._edit_generation = 0
         self._edited_image: Image.Image | None = None
         self._edited_result_path: Path | None = None
-        self._edited_preview_path: Path | None = None
-        self._eraser_undo: list[list[tuple[tuple[int, int, int, int], Image.Image]]] = []
+        self._eraser_undo = []
+        self._edited_tiles: set[tuple[int, int]] = set()
+        self._edit_revision = 0
+        self._saved_edit_revision = None
         self._edited_dirty = False
         self.library = None
         self.project_mode = project_mode
@@ -3036,13 +3540,94 @@ class MainWindow(QMainWindow):
                 self.cleaned_view.set_eraser_modifier_active(False)
 
     def library_busy(self):
-        return (self.character_workspace.busy() or self.project_home.task or self.library_export.task
+        return (getattr(self, "_saving_current", False)
+                or self.character_workspace.busy() or self.project_home.task or self.library_export.task
                 or getattr(self.library_duplicate, "task", None)
                 or self.library_coordination.task
                 or any(worker and worker.isRunning() for worker in
-                       (self.worker, self.batch_worker, self.export_worker, self.preview_worker)))
+                       (self.worker, self.batch_worker, self.export_worker,
+                        self.preview_worker if not isinstance(self.preview_worker, CleanupPreviewWorker) else None)))
+
+    def _read_workspace_positions(self):
+        try:
+            path = PREVIEW_CACHE / "工作区位置.json"
+            value = json.loads(path.read_text(encoding="utf-8"))
+            return value if isinstance(value, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _write_workspace_positions(self):
+        path = PREVIEW_CACHE / "工作区位置.json"
+        temporary = path.with_suffix(f".{uuid4().hex}.tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary.write_text(json.dumps(self._workspace_positions, ensure_ascii=False, indent=2), encoding="utf-8")
+            temporary.replace(path)
+        except OSError:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _position_key(self, stage):
+        if stage in ("算法调整", "新建字库"):
+            return f"全局::{stage}"
+        return f"{self.library.directory.resolve()}::{stage}" if self.library else None
+
+    @staticmethod
+    def _view_position(view):
+        return {"zoom": float(view.zoom), "pan": [float(view.pan.x()), float(view.pan.y())]}
+
+    def _save_card_position(self):
+        page = self.workspace_stack.currentWidget()
+        if page is self.character_workspace:
+            stage = "单字提取" if self.character_workspace.workflow_stage == "extract" else "OCR识别"
+            state = self.character_workspace.capture_position()
+        elif page is self.library_coordination:
+            stage, state = "字形统一", self.library_coordination.capture_position()
+        elif page is self.library_export:
+            stage, state = "字库导出", self.library_export.capture_position()
+        elif page is self.library_duplicate:
+            stage, state = "重复字形检查", self.library_duplicate.capture_position()
+        elif page is self.algorithm_adjustment:
+            stage, state = "算法调整", self.algorithm_adjustment.capture_position()
+        elif page is self.project_home.import_page:
+            stage = "字库添加" if page.project else "新建字库"
+            state = page.capture_position()
+            key = (f"{page.project.directory.resolve()}::{stage}" if page.project
+                   else self._position_key(stage))
+            self._workspace_positions[key] = state
+            self._write_workspace_positions()
+            return
+        elif self.workspace_stack.currentIndex() == 0:
+            if not self.library:
+                return
+            stage = "原图初始化"
+            state = {"source": self.source.name if self.source else "",
+                     "index": self.current_index,
+                     "view": self._view_position(self.original_view),
+                     "search": self.cleanup_file_search.text(),
+                     "filter": self.cleanup_file_filter.currentIndex(),
+                     "scroll": self.cleanup_project_files.verticalScrollBar().value()}
+            if self._cleanup_pending_view is not None:
+                zoom, pan = self._cleanup_pending_view
+                state["view"] = {"zoom": float(zoom), "pan": [float(pan.x()), float(pan.y())]}
+        else:
+            return
+        key = self._position_key(stage)
+        if key and isinstance(state, dict):
+            self._workspace_positions[key] = state
+            self._write_workspace_positions()
+
+    def _restore_card_position(self, project, stage):
+        key = (f"全局::{stage}" if stage in ("算法调整", "新建字库")
+               else f"{project.directory.resolve()}::{stage}")
+        value = self._workspace_positions.get(key)
+        return value if isinstance(value, dict) else None
 
     def show_library_home(self):
+        if self.workspace_stack.currentWidget() is self.algorithm_adjustment:
+            self._save_card_position()
         if (self.workspace_stack.currentWidget() is self.algorithm_adjustment
                 and not self.algorithm_adjustment.leave(self.show_library_home)):
             return
@@ -3050,16 +3635,30 @@ class MainWindow(QMainWindow):
             return
         if not self.character_workspace.resolve_review_edits(self.show_library_home):
             return
-        if self.library and self.workspace_stack.currentIndex() == 0 and not self._confirm_cleanup_leave():
-            return
-        self.project_home.refresh()
-        self.workspace_stack.setCurrentIndex(2)
+        if self.library and self.workspace_stack.currentIndex() == 0:
+            if not self._confirm_cleanup_leave(offer_save=True):
+                return
+            if self.source:
+                position = self._cleanup_pending_view
+                if position is None and (not self.original_view.pixmap.isNull() or not self.cleaned_view.pixmap.isNull()):
+                    position = self.original_view.zoom, QPointF(self.original_view.pan)
+                self._cleanup_positions[self.library.directory] = self.source, position
+            self._cancel_cleanup_previews()
+            self._high_res_timer.stop()
+            self._pending_high_res_views.clear()
+            self._edit_generation += 1
+        if self.workspace_stack.currentWidget() is not self.algorithm_adjustment:
+            self._save_card_position()
+        self.workspace_stack.setCurrentWidget(self.project_home)
         self.workspace_tabs.hide()
         self.library_title.hide()
+        self.project_home.resume()
 
     def show_algorithm_adjustment(self):
         if self.library_busy():
             return
+        self._save_card_position()
+        self.algorithm_adjustment.set_position_restore(self._restore_card_position(None, "算法调整"))
         self.algorithm_adjustment.open(self.project_home.libraries)
         self.workspace_tabs.hide()
         self.library_title.hide()
@@ -3068,6 +3667,7 @@ class MainWindow(QMainWindow):
     def leave_project(self):
         if self.library_busy():
             return
+        self._save_card_position()
         self.library = None
         self.library_title.hide()
         self.character_workspace.library = None
@@ -3110,7 +3710,7 @@ class MainWindow(QMainWindow):
         self.workspace_tabs.setCurrentIndex(0)
         self.workspace_stack.setCurrentIndex(0)
 
-    def _confirm_cleanup_leave(self, *, offer_save=False):
+    def _confirm_cleanup_leave(self, *, offer_save=False, keep_until_replaced=False):
         if not self.library or not self.result or self.current_saved and not self._edited_dirty:
             return True
         if not (self._edited_dirty or "processing_seconds" in self.result):
@@ -3119,7 +3719,7 @@ class MainWindow(QMainWindow):
             dialog = QMessageBox(self)
             dialog.setIcon(QMessageBox.Icon.Question)
             dialog.setWindowTitle("初始化图尚未保存")
-            dialog.setText("当前图片有未保存的修改。是否保存后翻页？")
+            dialog.setText("当前图片有未保存的修改。是否保存后继续？")
             save = dialog.addButton("保存", QMessageBox.ButtonRole.AcceptRole)
             discard = dialog.addButton("丢弃", QMessageBox.ButtonRole.DestructiveRole)
             cancel = dialog.addButton("取消", QMessageBox.ButtonRole.RejectRole)
@@ -3133,8 +3733,10 @@ class MainWindow(QMainWindow):
                 return False
         elif not ask_message(self, "初始化图尚未保存", "当前结果有未保存的修改，是否丢弃？", "丢弃修改", "继续编辑"):
             return False
-        self.current_saved = True
-        self._edited_dirty = False
+        if not keep_until_replaced:
+            self.current_saved = True
+            self._edited_dirty = False
+            self._update_cleanup_save_button()
         return True
 
     def open_library_stage(self, project, stage):
@@ -3142,6 +3744,7 @@ class MainWindow(QMainWindow):
             return
         if not self.character_workspace.resolve_review_edits(lambda: self.open_library_stage(project, stage)):
             return
+        self._save_card_position()
         self.library = project
         try:
             self.workspace_tabs.hide()
@@ -3150,7 +3753,9 @@ class MainWindow(QMainWindow):
             if stage == 0:
                 self._layout_cleanup_library(True)
                 self._refresh_page_cleanup_algorithm()
-            self.character_workspace.set_library_layout(stage == 1)
+            if stage in (1, "ocr"):
+                self.character_workspace.set_workflow_stage("ocr" if stage == "ocr" else "extract")
+            self.character_workspace.set_library_layout(stage in (1, "ocr"))
             if stage == 0:
                 self.source_root, self.output_root = project.original, project.initialized
                 self.source_dir_edit.setText(str(self.source_root))
@@ -3170,11 +3775,24 @@ class MainWindow(QMainWindow):
                 self.workspace_stack.setCurrentIndex(0)
                 self.cleanup_file_filter.setCurrentIndex(0)
                 self.cleanup_file_search.clear()
-                self.refresh_file_list()
+                from .workspace_position import decode_view, position_index, restore_scroll
+                state = self._restore_card_position(project, "原图初始化") or {}
+                self.cleanup_file_filter.setCurrentIndex(position_index(state.get("filter"), self.cleanup_file_filter.count()))
+                self.cleanup_file_search.setText(state.get("search", ""))
+                originals = project.originals
+                target = next((path for path in originals if path.name == state.get("source")), None)
+                if target is None and originals and state:
+                    target = originals[position_index(state.get("index"), len(originals))]
+                resume = ((target, decode_view(state.get("view"))) if target
+                          else self._cleanup_positions.get(project.directory))
+                self.refresh_file_list(resume=resume)
+                restore_scroll(self.cleanup_project_files, state.get("scroll", 0))
                 self.cleanup_project_sidebar.show()
                 self._update_cleanup_summary()
-            elif stage == 1:
+            elif stage in (1, "ocr"):
                 self.workspace_stack.setCurrentIndex(1)
+                self.character_workspace.set_position_restore(self._restore_card_position(
+                    project, "OCR识别" if stage == "ocr" else "单字提取"))
                 self.character_workspace.open_library(project)
             else:
                 if stage == 2:
@@ -3183,6 +3801,8 @@ class MainWindow(QMainWindow):
                     widget = self.library_export
                 else:
                     widget = self.library_duplicate
+                name = {2: "字形统一", 3: "字库导出"}.get(stage, "重复字形检查")
+                widget.set_position_restore(self._restore_card_position(project, name))
                 widget.load(project)
                 self.workspace_stack.setCurrentWidget(widget)
         except (ValueError, OSError, KeyError) as exc:
@@ -3191,6 +3811,7 @@ class MainWindow(QMainWindow):
     def _build_ui(self) -> None:
         self.setStyleSheet("""
             QMainWindow, QWidget { background:#171b20; color:#e6e9ed; font-family:'Microsoft YaHei'; }
+            QLabel { background:transparent; }
             QFrame#panel { background:#222831; border:1px solid #39424d; border-radius:7px; }
             QFrame#libraryCard { background:#202630; border:1px solid #37404d; border-radius:8px; }
             QFrame#libraryCreateCard { background:#202a36; border:1px solid #4d8cda; border-radius:8px; }
@@ -3213,7 +3834,8 @@ class MainWindow(QMainWindow):
             QPushButton#primary { background:#a94f36; color:white; border-color:#c46648; font-weight:600; }
             QPushButton#primary:hover { background:#bd6044; }
             QPushButton#save { background:#287b68; color:white; border-color:#3d9a82; font-weight:600; }
-            QPushButton#save:hover { background:#35947b; }
+            QPushButton#save:enabled:hover { background:#35947b; }
+            QPushButton#save:disabled { color:#6f7a86; border-color:#303943; background:#20262d; }
              QPushButton#quiet { background:#202832; color:#acbacb; border-color:#39424d; }
              QPushButton#quiet:hover { background:#2b3744; color:#d7eaff; }
              QPushButton#active { background:#284b70; color:#d7eaff; border-color:#466995; }
@@ -3231,7 +3853,9 @@ class MainWindow(QMainWindow):
         outer.setContentsMargins(12, 8, 12, 8)
         outer.setSpacing(6)
 
-        header = QHBoxLayout()
+        header_widget = QWidget()
+        self.workspace_header = header_widget
+        header = QHBoxLayout(header_widget)
         title = QLabel("ImageLab · 文献图像工作台")
         title.setObjectName("title")
         header.addWidget(title)
@@ -3248,10 +3872,17 @@ class MainWindow(QMainWindow):
         self.library_title.hide()
         header.addWidget(self.library_title)
         header.addStretch()
+        self.reset_view_button = QPushButton()
+        self.reset_view_button.setIcon(fit_view_icon())
+        self.reset_view_button.setIconSize(QSize(24, 24))
+        self.reset_view_button.setFixedSize(40, 36)
+        self.reset_view_button.setToolTip("重置视图 · 适合窗口")
+        self.reset_view_button.setAccessibleName("重置视图")
+        self.reset_view_button.clicked.connect(self.reset_views)
         return_home = QPushButton("返回首页")
         return_home.clicked.connect(self.show_library_home)
         header.addWidget(return_home)
-        outer.addLayout(header)
+        outer.addWidget(header_widget)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
@@ -3334,6 +3965,7 @@ class MainWindow(QMainWindow):
         from .glyph_coordination import GlyphCoordinationStage
         from .algorithm_workspace import AlgorithmAdjustmentPage
         self.project_home = ProjectHome(self, ROOT / "字库")
+        self.character_workspace.library_page_counts.connect(self.project_home.update_page_counts)
         self.algorithm_adjustment = AlgorithmAdjustmentPage(self)
         self.library_coordination = GlyphCoordinationStage(self)
         self.library_export = LibraryExportStage(self)
@@ -3345,7 +3977,8 @@ class MainWindow(QMainWindow):
         def update_header(_):
             page = self.workspace_stack.currentWidget()
             adjusting = page is self.algorithm_adjustment
-            stage_titles = {cleanup_workspace: "原图初始化", self.character_workspace: "单字提取",
+            stage_titles = {cleanup_workspace: "原图初始化", self.character_workspace:
+                            "OCR识别" if self.character_workspace.workflow_stage == "ocr" else "单字提取",
                             self.library_coordination: "字形统一", self.library_export: "字库导出",
                             self.library_duplicate: "重复字形检查"}
             stage_title = stage_titles.get(page) if self.library else None
@@ -3364,6 +3997,7 @@ class MainWindow(QMainWindow):
             self.workspace_stack.updateGeometry()
 
         self.workspace_stack.currentChanged.connect(update_header)
+        self.character_workspace.stage_changed.connect(lambda: update_header(0))
         self.project_home.import_page.title_changed.connect(update_header)
         self.workspace_stack.currentChanged.connect(fit_active_workspace)
         update_header(self.workspace_stack.currentIndex())
@@ -3494,13 +4128,10 @@ class MainWindow(QMainWindow):
         self.jump_label.setFixedHeight(36)
         self.jump_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         jump_layout.addWidget(self.jump_label)
-        self.jump_spin = NoWheelSpinBox()
+        self.jump_spin = PageJumpSpinBox()
+        self.jump_spin.setObjectName("cleanupPageJump")
         self.jump_spin.setRange(1, 1)
         self.jump_spin.setEnabled(False)
-        self.jump_spin.setFixedWidth(106)
-        self.jump_spin.setFixedHeight(36)
-        self.jump_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.jump_spin.setToolTip("输入图片序号后按 Enter 跳转")
         self.jump_spin.editingFinished.connect(self.jump_to_file)
         jump_layout.addWidget(self.jump_spin)
         jump_layout.activate()
@@ -3517,6 +4148,7 @@ class MainWindow(QMainWindow):
             view.high_res_finished.connect(self._load_next_high_res_view)
             view.zoomed_in.connect(self._queue_high_res_views)
         self.cleaned_view.erase_stroke.connect(self.erase_processed_stroke)
+        self.cleaned_view.high_res_replaced.connect(self._restore_edited_preview)
         self.cleaned_view.erase_started.connect(self.begin_erase)
         self.cleaned_view.erase_finished.connect(self.finish_erase)
         self.cleaned_view.eraser_size_changed.connect(self.eraser_size_changed)
@@ -3529,9 +4161,11 @@ class MainWindow(QMainWindow):
         self.original_filename = PreviewFilenameLabel()
         self.cleaned_filename.hide()
         self.original_filename.hide()
-        self.preview_splitter.addWidget(build_preview_panel(self.cleaned_view, self.cleaned_filename,
-                                                           self.transparent_preview))
-        self.preview_splitter.addWidget(build_preview_panel(self.original_view, self.original_filename))
+        self.cleaned_preview_panel = build_preview_panel(self.cleaned_view, self.cleaned_filename,
+                                                         self.transparent_preview)
+        self.original_preview_panel = build_preview_panel(self.original_view, self.original_filename)
+        self.preview_splitter.addWidget(self.cleaned_preview_panel)
+        self.preview_splitter.addWidget(self.original_preview_panel)
         layout.addWidget(self.preview_splitter, 1)
         return panel
 
@@ -3724,34 +4358,43 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(self.cleanup_project_actions)
         layout.setContentsMargins(0, 0, 0, 6)
         self.cleanup_sidebar_layout.insertWidget(4, self.cleanup_project_actions)
-        self.cleanup_review_button = QPushButton("保存", objectName="save")
-        self.cleanup_review_button.setToolTip("保存当前图片的审核结果，并前往当前筛选范围内的下一张。")
+        self.cleanup_review_button = QPushButton("保存修改", objectName="save")
+        self.cleanup_review_button.setToolTip("保存当前未保存的初始化结果，并前往当前筛选范围内的下一张。")
         self.cleanup_review_button.setEnabled(False)
         self.cleanup_review_button.clicked.connect(self._save_review_and_next)
-        self.cleanup_delete_button = QPushButton("删除")
+        self.cleanup_delete_button = QPushButton("删除当前图片")
         self.cleanup_delete_button.clicked.connect(self._delete_library_image)
-        self.cleanup_project_navigation = QWidget(self.cleanup_preview)
+        self.cleanup_confirm_button = QPushButton("通过审核")
+        self.cleanup_confirm_button.setToolTip("将当前初始化结果标为已审核，有未保存修改时先保存。")
+        self.cleanup_confirm_button.setEnabled(False)
+        self.cleanup_confirm_button.clicked.connect(self._confirm_initialized_review)
+        self.cleanup_project_navigation = QWidget()
         self.cleanup_preview.layout().addWidget(self.cleanup_project_navigation)
         self.cleanup_project_navigation.hide()
+        self.cleanup_project_navigation.setFixedHeight(36)
         self.cleanup_project_navigation_layout = navigation = QGridLayout(self.cleanup_project_navigation)
         navigation.setContentsMargins(0, 0, 0, 0)
-        navigation.setHorizontalSpacing(16)
+        navigation.setHorizontalSpacing(8)
         navigation.setColumnStretch(0, 1)
+        navigation.setColumnStretch(1, 0)
         navigation.setColumnStretch(2, 1)
-        self.reset_view_button = QPushButton()
-        self.reset_view_button.setIcon(fit_view_icon())
-        self.reset_view_button.setIconSize(QSize(22, 22))
-        self.reset_view_button.setFixedWidth(48)
-        self.reset_view_button.setToolTip("重置视图 · 适合窗口")
-        self.reset_view_button.setAccessibleName("重置视图")
-        self.reset_view_button.clicked.connect(self.reset_views)
+        action_group = QWidget()
+        action_group_layout = QHBoxLayout(action_group)
+        action_group_layout.setContentsMargins(0, 0, 0, 0)
+        action_group_layout.setSpacing(8)
+        action_group_layout.addWidget(self.cleanup_review_button)
+        action_group_layout.addWidget(self.cleanup_confirm_button)
+        left_actions = QWidget()
+        left_actions_layout = QHBoxLayout(left_actions)
+        left_actions_layout.setContentsMargins(0, 0, 0, 0)
+        left_actions_layout.setSpacing(18)
+        left_actions_layout.addWidget(self.cleanup_delete_button)
+        left_actions_layout.addWidget(action_group)
+        side_width = max(left_actions.sizeHint().width(), self.cleanup_paging.sizeHint().width())
+        navigation.setColumnMinimumWidth(0, side_width)
+        navigation.setColumnMinimumWidth(2, side_width)
+        navigation.addWidget(left_actions, 0, 0, Qt.AlignmentFlag.AlignLeft)
         navigation.addWidget(self.reset_view_button, 0, 1, Qt.AlignmentFlag.AlignCenter)
-        self.cleanup_file_actions = QHBoxLayout()
-        self.cleanup_file_actions.setSpacing(12)
-        self.cleanup_file_actions.addWidget(self.cleanup_review_button)
-        self.cleanup_file_actions.addWidget(self.cleanup_delete_button)
-        self.cleanup_file_actions.addStretch()
-        navigation.addLayout(self.cleanup_file_actions, 0, 0)
         self.cleanup_first_row, self.cleanup_batch_row = QHBoxLayout(), QHBoxLayout()
         layout.addLayout(self.cleanup_first_row)
         layout.addLayout(self.cleanup_batch_row)
@@ -3763,6 +4406,7 @@ class MainWindow(QMainWindow):
         self.preview_title.setVisible(not active)
         self.legacy_reset_view_button.setVisible(not active)
         self.cleanup_project_navigation.setVisible(active)
+        self.reset_view_button.setVisible(active)
         self.cleanup_navigation_widget.setVisible(not active)
         self.original_filename.setVisible(active)
         self.cleaned_filename.setVisible(active)
@@ -3775,8 +4419,9 @@ class MainWindow(QMainWindow):
             for layout in (self.cleanup_actions, self.cleanup_first_row, self.cleanup_batch_row):
                 layout.removeWidget(control)
         if active:
-            self.cleanup_project_navigation_layout.addWidget(self.cleanup_paging, 0, 2, Qt.AlignmentFlag.AlignRight)
-            self.process_button.setText("重新抠图")
+            self.cleanup_project_navigation_layout.addWidget(
+                self.cleanup_paging, 0, 2, Qt.AlignmentFlag.AlignRight)
+            self.preview_splitter.setSizes([1000, 1000])
             self.cleanup_first_row.addWidget(self.process_button, 1)
             self.cleanup_batch_row.addWidget(self.batch_button, 1)
         else:
@@ -3786,6 +4431,7 @@ class MainWindow(QMainWindow):
                                              self.batch_button)):
                 self.cleanup_actions.insertWidget(index, control)
         self.progress_label.setVisible(not active)
+        self._update_cleanup_save_button()
 
     def _refresh_page_cleanup_algorithm(self):
         if not self.library:
@@ -3812,21 +4458,17 @@ class MainWindow(QMainWindow):
         try:
             self.library.set_cleanup_binding(self.source, self.page_cleanup_algorithm.itemData(index))
             self._refresh_cleanup_project_files()
-            self.status.setText("已设置当前图片的抠图算法，可点击「处理当前图片」应用。")
+            self.status.setText(f"已设置当前图片的抠图算法，可点击「{self.process_button.text()}」应用。")
         except (ValueError, OSError) as exc:
             self._refresh_page_cleanup_algorithm()
             show_message(self, QMessageBox.Icon.Warning, "无法更换抠图算法", str(exc))
 
     def _save_review_and_next(self):
-        if not self.library or self.library_busy() or not self.result or not self.source:
+        if not self.cleanup_review_button.isEnabled() or self.library_busy():
             return
         try:
-            if self.current_saved and not self._edited_dirty:
-                self.library.review_initialized(self.source)
-                self._refresh_cleanup_project_files()
-            else:
-                if not self.save_current(reviewed=True):
-                    return
+            if not self.save_current(reviewed=True):
+                return
         except (ValueError, OSError) as exc:
             show_message(self, QMessageBox.Icon.Warning, "无法保存审核", str(exc))
             return
@@ -3836,6 +4478,21 @@ class MainWindow(QMainWindow):
             self.change_file(next_row - self.current_index)
         else:
             self.status.setText("已保存审核，当前筛选范围内没有下一张。")
+
+    def _confirm_initialized_review(self):
+        if not self.cleanup_confirm_button.isEnabled() or self.library_busy():
+            return
+        try:
+            if not self.current_saved or self._edited_dirty:
+                if not self.save_current(reviewed=True):
+                    return
+            else:
+                self.library.review_initialized(self.source)
+                self._refresh_cleanup_project_files()
+            self._update_cleanup_save_button()
+            self.status.setText(f"「{self.source.name}」已审核。")
+        except (ValueError, OSError) as exc:
+            show_message(self, QMessageBox.Icon.Warning, "无法确认审核", str(exc))
 
     def _delete_library_image(self):
         if not self.library or not self.source or self.library_busy():
@@ -3849,6 +4506,7 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError) as exc:
             show_message(self, QMessageBox.Icon.Warning, "无法删除图片", str(exc))
             return
+        self.project_home.update_page_counts(self.library, {}, removed=(self.source.stem,))
         index = self.current_index
         self.files = self.library.originals
         self.current_index = min(index, len(self.files) - 1)
@@ -4011,11 +4669,12 @@ class MainWindow(QMainWindow):
             self.refresh_file_list()
             self.batch_button.setEnabled(bool(self.files))
 
-    def refresh_file_list(self) -> None:
+    def refresh_file_list(self, *, resume=None) -> None:
         if not self.source_root:
             return
         # 仅处理所选目录下的直属图片文件。
         iterator = self.source_root.glob("*")
+        previous = self.files
         self.files = self.library.originals if self.library else sorted(
             (
                 path
@@ -4027,11 +4686,18 @@ class MainWindow(QMainWindow):
             key=lambda path: str(path).lower(),
         )
         self.current_index = 0 if self.files else -1
+        if resume and resume[0] in self.files:
+            self.current_index = self.files.index(resume[0])
         if self.library:
-            self._refresh_cleanup_project_files()
+            manifest = (self.library.metadata / "项目.json").stat()
+            key = (self.library.directory, manifest.st_mtime_ns, manifest.st_size)
+            if key != self._cleanup_list_key or previous != self.files:
+                self._refresh_cleanup_project_files()
+                self._cleanup_list_key = key
         self._update_page_controls()
         if self.current_index >= 0:
-            self.load_current_file()
+            view_state = resume[1] if resume and resume[0] == self.files[self.current_index] else None
+            self.load_current_file(view_state=view_state)
         else:
             self.source = None
             self.result = None
@@ -4058,14 +4724,33 @@ class MainWindow(QMainWindow):
             self.cleanup_project_files.blockSignals(previous)
 
     def _refresh_cleanup_project_files(self):
-        previous = self.cleanup_project_files.blockSignals(True)
-        self.cleanup_project_files.clear()
-        for path in self.files:
-            state = self.library.cleanup_state(path)
-            self.cleanup_project_files.add_original(path, state)
-        self.cleanup_project_files.setCurrentRow(self.current_index)
-        self.cleanup_project_files.blockSignals(previous)
+        listing = self.cleanup_project_files
+        states = [(path, self.library.cleanup_state(path)) for path in self.files]
+        previous = listing.blockSignals(True)
+        listing.setUpdatesEnabled(False)
+        try:
+            # 保存只更新状态，复用列表条目，避免在 Qt 回调中反复销毁整张列表。
+            matching = (listing.count() == len(states)
+                        and all(listing.item(row).data(Qt.ItemDataRole.UserRole) == path
+                                for row, (path, _) in enumerate(states)))
+            if matching:
+                for row, (path, state) in enumerate(states):
+                    item = listing.item(row)
+                    text = f"{path.name}\n{state}"
+                    if item.text() != text:
+                        item.setText(text)
+            else:
+                # 脱离模型后由 Python 释放旧条目，避免 clear 的原生批量析构路径。
+                old_items = [listing.takeItem(0) for _ in range(listing.count())]
+                for path, state in states:
+                    listing.add_original(path, state)
+                old_items.clear()
+            listing.setCurrentRow(self.current_index)
+        finally:
+            listing.blockSignals(previous)
+            listing.setUpdatesEnabled(True)
         self._filter_cleanup_project_files()
+        self._update_cleanup_save_button()
 
     def _filter_cleanup_project_files(self):
         query = self.cleanup_file_search.text().strip().casefold()
@@ -4082,7 +4767,9 @@ class MainWindow(QMainWindow):
         self._update_page_controls()
 
     def change_file(self, offset: int) -> None:
-        if not self.files or self.preview_worker and self.preview_worker.isRunning() or self.worker and self.worker.isRunning() or self.character_worker and self.character_worker.isRunning() or self.batch_worker and self.batch_worker.isRunning() or self.export_worker and self.export_worker.isRunning():
+        if getattr(self, "_saving_current", False):
+            return
+        if not self.files or self._blocking_cleanup_job():
             return
         target = self.current_index + offset
         if 0 <= target < len(self.files):
@@ -4093,7 +4780,9 @@ class MainWindow(QMainWindow):
             self.load_current_file()
 
     def jump_to_file(self) -> None:
-        if not self.files or self.preview_worker and self.preview_worker.isRunning() or self.worker and self.worker.isRunning() or self.character_worker and self.character_worker.isRunning() or self.batch_worker and self.batch_worker.isRunning() or self.export_worker and self.export_worker.isRunning():
+        if getattr(self, "_saving_current", False):
+            return
+        if not self.files or self._blocking_cleanup_job():
             return
         target = self.jump_spin.value() - 1
         if target == self.current_index:
@@ -4106,7 +4795,12 @@ class MainWindow(QMainWindow):
             self._update_page_controls()
             self.load_current_file()
 
-    def load_current_file(self, *, show_progress: bool = True) -> None:
+    def _blocking_cleanup_job(self):
+        legacy_preview = self.preview_worker if not isinstance(self.preview_worker, CleanupPreviewWorker) else None
+        return any(worker and worker.isRunning() for worker in
+                   (legacy_preview, self.worker, self.character_worker, self.batch_worker, self.export_worker))
+
+    def load_current_file(self, *, show_progress: bool = True, view_state=None) -> None:
         if self.current_index < 0 or self.current_index >= len(self.files):
             return
         self._set_current_preview_source(self.files[self.current_index])
@@ -4120,6 +4814,17 @@ class MainWindow(QMainWindow):
         use_spinner = bool(self.library and show_progress)
         self.original_view.set_loading(use_spinner)
         self.cleaned_view.set_loading(use_spinner)
+        if self.library:
+            existing = self.library.working_result(self.source)
+            self._cleanup_pending_view = view_state
+            self._cleanup_preview_waiting = {"original"}
+            self._queue_cleanup_preview("original", self.source)
+            if existing.is_file():
+                self._cleanup_preview_waiting.add("result")
+                self._queue_cleanup_preview("result", existing)
+            else:
+                self.cleaned_view.set_loading(False)
+            return
         self.preview_worker = PreviewWorker(self.source)
         if not self.library:
             self.preview_worker.progress.connect(self._set_progress)
@@ -4129,28 +4834,143 @@ class MainWindow(QMainWindow):
         self.preview_worker.start()
 
     def _set_current_preview_source(self, source: Path) -> None:
+        self._cancel_cleanup_previews()
         self._high_res_timer.stop()
         self._pending_high_res_views.clear()
         self.source = source
         if self.library:
             self._refresh_page_cleanup_algorithm()
             self.cleanup_review_button.setEnabled(False)
+            self.cleanup_confirm_button.setEnabled(False)
         self.result = None
         self.current_result_dir = None
-        self.current_saved = False
-        self._edited_image = None
-        self._edited_result_path = None
-        self._edited_preview_path = None
-        self._eraser_undo.clear()
-        self._edited_dirty = False
-        self._edit_generation += 1
+        self._reset_eraser_edits(saved=False)
         self.cleaned_view.set_eraser_target(False)
         self.file_label.setText(self.source.name)
         self.file_label.setToolTip(str(self.source))
         self._update_preview_filenames()
         self.preview_source = None
 
+    def _cancel_cleanup_previews(self):
+        self._cleanup_preview_generation += 1
+        self._cleanup_preview_pending.clear()
+        self._cleanup_preview_waiting.clear()
+        self._cleanup_pending_view = None
+        self._edit_prefetch.stop()
+        for worker in self._cleanup_preview_workers.values():
+            worker.requestInterruption()
+
+    def _queue_cleanup_preview(self, side, source):
+        self._cleanup_preview_pending[side] = (source, self._cleanup_preview_generation)
+        if side not in self._cleanup_preview_workers:
+            self._start_cleanup_preview(side)
+
+    def _start_cleanup_preview(self, side):
+        pending = self._cleanup_preview_pending.pop(side, None)
+        if pending is None:
+            return
+        source, generation = pending
+        worker = CleanupPreviewWorker(source, side, generation, self)
+        self._cleanup_preview_workers[side] = worker
+        if side == "original":
+            self.preview_worker = worker
+        worker.completed.connect(self._cleanup_preview_ready)
+        worker.failed.connect(self._cleanup_preview_failed)
+        worker.finished.connect(self._finish_cleanup_preview)
+        worker.start()
+
+    @Slot(object, object, object)
+    def _cleanup_preview_ready(self, image, size, dpi):
+        worker = self.sender()
+        if worker.generation != self._cleanup_preview_generation:
+            return
+        side = worker.side
+        view = self.original_view if side == "original" else self.cleaned_view
+        other = self.cleaned_view if side == "original" else self.original_view
+        old_state = self._cleanup_pending_view
+        if old_state is None and not other.pixmap.isNull() and (other.pan != QPointF() or other.zoom != other.fit_scale()):
+            old_state = other.zoom, QPointF(other.pan)
+        self._syncing_views = True
+        try:
+            view.set_preview_image(image, high_res_source=worker.source)
+            view.set_coordinate_size(*size, dpi[0])
+            view.preview_uses_reduction = True
+        finally:
+            self._syncing_views = False
+        if old_state is None:
+            self.reset_views()
+        else:
+            for pane in (self.original_view, self.cleaned_view):
+                pane.set_view_state(*old_state)
+            self._queue_high_res_views()
+        if side == "result":
+            self.result = self._existing_result_details(worker.source, size, dpi)
+            self.result["provenance"] = self.library.cleanup_record(self.source)
+            self.current_result_dir = worker.source.parent
+            self._reset_eraser_edits(saved=True)
+            self._update_preview_filenames()
+            self._edit_prefetch.start()
+        elif self.result:
+            self.result.update(original_width=size[0], original_height=size[1])
+        self._complete_cleanup_preview_side(side)
+
+    def _complete_cleanup_preview_side(self, side):
+        self._cleanup_preview_waiting.discard(side)
+        if self._cleanup_preview_waiting:
+            return
+        self._cleanup_pending_view = None
+        self.process_button.setEnabled(not self.original_view.pixmap.isNull())
+        self.batch_button.setEnabled(bool(self.files and self.output_root))
+        self.progress_bar.hide()
+        if self.result:
+            self.status.setText(getattr(self, "_cleanup_batch_summary", "") or "当前显示已存在的处理结果。")
+            self._cleanup_batch_summary = ""
+        elif not self.original_view.pixmap.isNull():
+            self.status.setText("可以处理当前图片，或使用批量初始化")
+
+    @Slot(str)
+    def _cleanup_preview_failed(self, message):
+        worker = self.sender()
+        if worker.generation != self._cleanup_preview_generation:
+            return
+        view = self.original_view if worker.side == "original" else self.cleaned_view
+        view.set_loading(False)
+        self._complete_cleanup_preview_side(worker.side)
+        self.status.setText(f"{view.title}载入失败：{message}")
+
+    @Slot()
+    def _finish_cleanup_preview(self):
+        worker = self.sender()
+        if self.preview_worker is worker:
+            self.preview_worker = None
+        self._cleanup_preview_workers.pop(worker.side, None)
+        self._start_cleanup_preview(worker.side)
+        worker.deleteLater()
+
+    def _reset_eraser_edits(self, *, saved: bool) -> None:
+        self._edited_image = None
+        self._edited_result_path = None
+        self._eraser_undo.clear()
+        self._edited_tiles.clear()
+        self._edit_revision = 0
+        self._saved_edit_revision = 0 if saved else None
+        self._edited_dirty = False
+        self.current_saved = saved
+        self._edit_generation += 1
+
+    def _update_cleanup_save_button(self) -> None:
+        self.cleanup_review_button.setEnabled(bool(self.library and self.source and self.result
+                                                   and (not self.current_saved or self._edited_dirty)))
+        if self.library:
+            has_result = bool(self.source and (self.result or self.library.existing_result_path(self.source).is_file()))
+            self.process_button.setText("重新初始化当前页" if has_result else "初始化当前页")
+        can_review = bool(self.library and self.source and self.result and not self.library_busy())
+        self.cleanup_confirm_button.setEnabled(bool(can_review and (
+            not self.current_saved or self._edited_dirty
+            or not self.library.cleanup_state(self.source).startswith("已审核"))))
+
     def _update_preview_filenames(self) -> None:
+        self._update_cleanup_save_button()
         self.original_filename.set_filename(self.source.name if self.source else "")
         name = ""
         if self.library and self.source and self.result:
@@ -4250,15 +5070,16 @@ class MainWindow(QMainWindow):
         if self.library:
             if self.library_busy():
                 return
-            if not self._confirm_cleanup_leave():
+            if not self._confirm_cleanup_leave(keep_until_replaced=True):
                 return
             from .library_project import bound_algorithm
             try:
                 processor = bound_algorithm("cleanup", self.library.cleanup_binding(self.source)).process_image
+                params = self.library.cleanup_parameters(self.source)
+                provenance = self.library.cleanup_provenance(params, self.source, executed=True)
             except ValueError as exc:
                 show_message(self, QMessageBox.Icon.Warning, "无法处理图片", str(exc))
                 return
-            params = self.library.cleanup_parameters(self.source)
         else:
             processor, params = None, self._current_params()
         self.process_button.setEnabled(False)
@@ -4267,12 +5088,13 @@ class MainWindow(QMainWindow):
         PREVIEW_CACHE.mkdir(parents=True, exist_ok=True)
         output_dir = ((self.library.metadata if self.library else PREVIEW_CACHE) /
                       "current_results" / f"{self.source.stem}_{self.source.stat().st_size}")
-        self.current_result_dir = output_dir
-        self.current_saved = False
+        self.cleanup_review_button.setEnabled(False)
+        self.cleanup_confirm_button.setEnabled(False)
+        self.cleaned_view.set_eraser_target(False)
         self.worker = ProcessWorker(self.source, output_dir, params["image_type"], params["mode"], params["keep_faint"], params)
         self.worker.processor = processor
         if self.library:
-            self.worker.provenance = self.library.cleanup_provenance(params, self.source)
+            self.worker.provenance = provenance
         self.worker.progress.connect(self._set_progress)
         self.worker.completed.connect(self.processing_done)
         self.worker.failed.connect(self.processing_failed)
@@ -4281,20 +5103,13 @@ class MainWindow(QMainWindow):
 
     def processing_done(self, result: dict, existing: bool = False) -> None:
         if self.library:
-            result["provenance"] = (self.library.cleanup_record(self.source) if existing
-                                    else self.worker.provenance)
+            result["provenance"] = (self.library.cleanup_record(self.source) if existing else
+                                    {**self.worker.provenance, "processing_seconds": result.get("processing_seconds")})
         self.result = result
         self.current_result_dir = Path(result["output_dir"])
-        self.current_saved = existing
-        self._edited_image = None
-        self._edited_result_path = None
-        self._edited_preview_path = None
-        self._eraser_undo.clear()
-        self._edited_dirty = False
-        self._edit_generation += 1
+        self._reset_eraser_edits(saved=existing)
         self._update_preview_filenames()
         self.progress_bar.hide()
-        self.cleanup_review_button.setEnabled(True)
         self.progress_bar.setValue(100)
         elapsed = result.get("processing_seconds") if not existing else None
         if elapsed is not None:
@@ -4308,6 +5123,7 @@ class MainWindow(QMainWindow):
         cleaned_preview = Path(result.get("preview_path", result.get("enhanced_preview", output_dir / result["enhanced"])))
         cleaned_full = output_dir / result["enhanced"]
         self.cleaned_view.set_image(cleaned_preview, high_res_source=cleaned_full)
+        self.cleaned_view.preview_uses_reduction = existing
         self.cleaned_view.set_coordinate_size(result["width"], result["height"], result.get("dpi", 300))
         self.original_view.set_coordinate_size(result["original_width"], result["original_height"], _read_dpi(self.source))
         self.reset_views()
@@ -4358,6 +5174,15 @@ class MainWindow(QMainWindow):
         worker.finished.connect(lambda: self._edit_loaders.remove(worker) if worker in self._edit_loaders else None)
         worker.start()
 
+    @Slot()
+    def _prefetch_edit_image(self):
+        if not self.result or self._edited_image is not None or self.workspace_stack.currentIndex() != 0:
+            return
+        if self._cleanup_preview_waiting or self._edit_loaders:
+            self._edit_prefetch.start()
+            return
+        self._prepare_edit_image(Path(self.result["output_dir"]) / self.result["enhanced"])
+
     def _write_edited_file(self) -> None:
         if self._edited_image is None or not self.result:
             return
@@ -4369,49 +5194,62 @@ class MainWindow(QMainWindow):
         dpi_y = float(self.result.get("dpi_y", dpi_x))
         self._edited_image.save(self._edited_result_path, format="TIFF", compression="tiff_lzw", dpi=(dpi_x, dpi_y))
 
-    def _refresh_edited_preview(self) -> None:
-        if self._edited_image is None or not self.result:
+    @Slot()
+    def _restore_edited_preview(self) -> None:
+        """将本页修改同步到新载入的高清缓存，包括超出撤销范围的笔迹。"""
+        image = self._edited_image
+        if image is None or not self._edited_tiles:
             return
-        self.cleaned_view.update()
+        size = self._EDIT_TILE_SIZE
+        boxes = ((x, y, min(x + size, image.width), min(y + size, image.height))
+                 for x, y in self._edited_tiles)
+        self.cleaned_view.update_edited_pixels(image, boxes)
+
+    def _sync_eraser_preview(self, boxes) -> None:
+        size = self._EDIT_TILE_SIZE
+        for left, top, right, bottom in boxes:
+            self._edited_tiles.update((x, y)
+                                      for y in range(top // size * size, bottom, size)
+                                      for x in range(left // size * size, right, size))
+        self.cleaned_view.update_edited_pixels(self._edited_image, boxes)
 
     def begin_erase(self) -> None:
         if self._edited_image is None:
             return
         # 只保存受影响的像素补丁，减少撤销记录的内存开销。
-        self._eraser_undo.append([])
-        path = QPainterPath()
-        path.setFillRule(Qt.FillRule.WindingFill)
-        self.cleaned_view.erase_paths.append(path)
-        if len(self._eraser_undo) > 20:
-            for _, patch in self._eraser_undo.pop(0):
-                patch.close()
-            # 继续显示较早的擦除痕迹，撤销范围为最近二十笔。
+        self._eraser_undo.append((self._edit_revision, []))
 
     def eraser_size_changed(self, size: float) -> None:
         self.status.setText(f"橡皮擦大小：{size:.0f}px（Ctrl+滚轮调整，Ctrl+Z 撤销）")
 
     def undo_erase(self) -> None:
-        if not self._eraser_undo or self._edited_image is None:
+        if not self._eraser_undo or self._edited_image is None or self.worker and self.worker.isRunning():
             return
-        for box, patch in reversed(self._eraser_undo.pop()):
+        if not self._eraser_undo[-1][1]:
+            self._eraser_undo.pop()
+        if not self._eraser_undo:
+            return
+        self._edit_revision, patches = self._eraser_undo.pop()
+        for box, patch in reversed(patches):
             self._edited_image.paste(patch, box[:2])
             patch.close()
-        if self.cleaned_view.erase_paths:
-            self.cleaned_view.erase_paths.pop()
-        self._edited_dirty = True
-        self.current_saved = False
+        self.current_saved = self._edit_revision == self._saved_edit_revision
+        self._edited_dirty = (not self.current_saved and
+                              (self._edit_revision != 0 or self._saved_edit_revision not in (0, None)))
         self._update_preview_filenames()
-        self.cleaned_view.update()
+        self._sync_eraser_preview([box for box, _ in patches])
         self.status.setText("已撤销最近一次橡皮擦修改")
 
     def finish_erase(self) -> None:
-        if self._edited_image is not None:
+        if self._eraser_undo and not self._eraser_undo[-1][1]:
+            self._eraser_undo.pop()
+        if self._edited_dirty:
             label = self.cleanup_review_button.text() if self.library else self.export_button.text()
             self.status.setText(f"点击“{label}”保存橡皮擦修改，按 Ctrl + Z 撤销")
 
     def erase_processed_stroke(self, start: QPointF, end: QPointF) -> None:
         image = self._edited_image
-        if image is None:
+        if image is None or self.worker and self.worker.isRunning():
             return
         rect = self.cleaned_view._image_rect()
         if rect.width() <= 0 or rect.height() <= 0:
@@ -4440,20 +5278,27 @@ class MainWindow(QMainWindow):
         if not np.any(hit & (pixels[:, :, 3] > 0)):
             before.close()
             return
-        self._eraser_undo[-1].append((box, before))
+        self._eraser_undo[-1][1].append((box, before))
+        if len(self._eraser_undo) > 20:
+            _, oldest = self._eraser_undo.pop(0)
+            for _, patch in oldest:
+                patch.close()
         pixels[:, :, 3][hit] = 0
         image.paste(Image.fromarray(pixels, "RGBA"), (left, top))
-        was_saved = self.current_saved
+        state_changed = self.current_saved or not self._edited_dirty
+        self._edit_revision = object()
         self._edited_dirty = True
         self.current_saved = False
-        if was_saved:
+        if state_changed:
             self._update_preview_filenames()
-        self.cleaned_view.paint_eraser_preview(start, end)
+        self._sync_eraser_preview([box])
         self.status.setText("橡皮擦已修改处理结果；按住 Ctrl + 鼠标左键拖动可继续擦除")
 
     def processing_failed(self, message: str) -> None:
         self.progress_bar.hide()
         self.process_button.setEnabled(True)
+        self._update_cleanup_save_button()
+        self.cleaned_view.set_eraser_target(self._edited_image is not None)
         self.status.setText("处理失败")
         show_message(self, QMessageBox.Icon.Critical, "处理失败", message)
 
@@ -4476,6 +5321,7 @@ class MainWindow(QMainWindow):
             self.original_view.set_preview_image(original, high_res_source=source)
             self.original_view.set_coordinate_size(*original_size, original_dpi)
             self.cleaned_view.set_preview_image(cleaned, high_res_source=result_path)
+            self.cleaned_view.preview_uses_reduction = True
             self.cleaned_view.set_coordinate_size(*cleaned_size, cleaned_dpi[0])
         finally:
             self._syncing_views = False
@@ -4483,6 +5329,7 @@ class MainWindow(QMainWindow):
         self.result = self._existing_result_details(result_path, cleaned_size, cleaned_dpi)
         self.result["provenance"] = self.library.cleanup_record(source)
         self.current_result_dir = result_path.parent
+        self._saved_edit_revision = self._edit_revision
         self.current_saved = True
         self._update_preview_filenames()
         self._batch_preview_displayed = True
@@ -4515,7 +5362,9 @@ class MainWindow(QMainWindow):
         self.batch_worker.show_previews = bool(self.library)
         self._batch_preview_displayed = False
         if self.library:
+            self._cancel_cleanup_previews()
             self.cleanup_review_button.setEnabled(False)
+            self.cleanup_confirm_button.setEnabled(False)
             self.export_button.setEnabled(False)
             self.cleaned_view.set_eraser_target(False)
             self._edit_generation += 1
@@ -4556,6 +5405,8 @@ class MainWindow(QMainWindow):
         self.status.setText(f"批量处理{state}：成功 {summary.get('succeeded', 0)} 张，跳过 {summary.get('skipped', 0)} 张，失败 {len(failed)} 张{timing}")
         self.progress_label.setText(f"批量任务结束{timing}")
         if self.library:
+            if summary.get("saved_pages"):
+                self.project_home.update_page_counts(self.library, {source.stem: None for source in summary["saved_pages"]})
             self._refresh_cleanup_project_files()
             if self._batch_preview_displayed:
                 self._enable_batch_result_editing()
@@ -4578,7 +5429,7 @@ class MainWindow(QMainWindow):
         show_message(self, QMessageBox.Icon.Critical, "批量处理失败", message)
 
     def _enable_batch_result_editing(self):
-        self.cleanup_review_button.setEnabled(True)
+        self._update_cleanup_save_button()
         self._prepare_edit_image(self.current_result_dir / self.result["enhanced"])
 
     def cancel_batch(self) -> None:
@@ -4599,6 +5450,8 @@ class MainWindow(QMainWindow):
             self._syncing_views = False
 
     def save_current(self, *, reviewed=False) -> bool:
+        if getattr(self, "_saving_current", False):
+            return False
         if self.library and self.library_busy():
             return False
         if not self.result:
@@ -4652,40 +5505,61 @@ class MainWindow(QMainWindow):
         worker = ExportWorker(source, destination_file, params, dpi)
         if self.library:
             project, original = self.library, self.source
-            provenance = self.result.get("provenance") or project.cleanup_provenance(project.cleanup_parameters(original), original)
+            provenance = self.result.get("provenance") or {}
             manual = self._edited_dirty or provenance.get("manual", False)
-            worker.project_save = lambda image: project.save_initialized(original, image, dpi, provenance, manual, reviewed=reviewed)
+
+            def save_project_image(image):
+                path = project.save_initialized(original, image, dpi, provenance, manual, reviewed=reviewed)
+                _cache_saved_page(path, image)
+
+            worker.project_save = save_project_image
         self.export_worker = worker
         loop = QEventLoop()
         errors = []
         worker.progress.connect(self._set_progress)
         worker.failed.connect(errors.append)
         worker.finished.connect(loop.quit)
-        controls = [self.settings_panel, self.previous_button, self.next_button, self.jump_spin, self.cleaned_view]
+        controls = [self.settings_panel, self.cleanup_project_sidebar, self.cleanup_preview]
         states = [control.isEnabled() for control in controls]
         for control in controls:
             control.setEnabled(False)
         self.progress_bar.setValue(0)
         self.progress_bar.show()
-        worker.start()
-        loop.exec()
-        worker.wait()
-        self.progress_bar.hide()
-        for control, state in zip(controls, states):
-            control.setEnabled(state)
+        self._saving_current = True
+        diagnostic_event("开始保存初始化图", 图片=self.source, 保存路径=destination_file)
+        try:
+            worker.start()
+            loop.exec()
+            worker.wait()
+        finally:
+            self._saving_current = False
+            self.progress_bar.hide()
+            for control, state in zip(controls, states):
+                control.setEnabled(state)
         if errors:
+            diagnostic_event("保存初始化图失败", 图片=self.source, 错误=errors[0])
             self.progress_label.setText("保存失败")
             show_message(self, QMessageBox.Icon.Warning, "保存失败", errors[0])
             return False
         self.current_saved = True
         if self.library:
+            self._saved_edit_revision = self._edit_revision
             self._edited_dirty = False
+            self.project_home.update_page_counts(self.library, {self.source.stem: None})
             self._update_preview_filenames()
+            diagnostic_event("开始刷新初始化列表", 图片=self.source, 条目数=len(self.files))
             self._refresh_cleanup_project_files()
+            diagnostic_event("初始化列表刷新完成", 图片=self.source)
         self.status.setText(f"当前图片已保存到：{destination_file}")
+        diagnostic_event("初始化图保存完成", 图片=self.source, 保存路径=destination_file)
         return True
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        if getattr(self, "_saving_current", False):
+            event.ignore()
+            return
+        if self.workspace_stack.currentWidget() is self.algorithm_adjustment:
+            self._save_card_position()
         if not self.algorithm_adjustment.leave(self.close):
             event.ignore()
             return
@@ -4700,9 +5574,12 @@ class MainWindow(QMainWindow):
         if not self.character_workspace.resolve_review_edits(self.close):
             event.ignore()
             return
+        if self.workspace_stack.currentWidget() is not self.algorithm_adjustment:
+            self._save_card_position()
         self._high_res_timer.stop()
         self._pending_high_res_views.clear()
         self._edit_generation += 1
+        self._cancel_cleanup_previews()
         self.original_view.set_loading(False)
         self.cleaned_view.set_loading(False)
         self.character_workspace.shutdown()
@@ -4710,12 +5587,14 @@ class MainWindow(QMainWindow):
         if self.batch_worker:
             self.batch_worker.request_cancel()
         self.project_home.import_page.shutdown_previews()
+        self.project_home.shutdown_statistics()
         self.library_export.shutdown_previews()
         self.library_coordination.pending_preview = None
         if self.library_coordination.preview_worker:
             self.library_coordination.preview_worker.wait()
         workers = [self.worker, self.preview_worker, self.character_worker, self.batch_worker, self.export_worker,
-                   *self._edit_loaders, *self.original_view._loaders, *self.cleaned_view._loaders]
+                   *self._cleanup_preview_workers.values(), *self._edit_loaders,
+                   *self.original_view._loaders, *self.cleaned_view._loaders]
         for worker in workers:
             if worker and worker.isRunning():
                 worker.requestInterruption()

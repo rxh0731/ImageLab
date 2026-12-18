@@ -2,14 +2,14 @@
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QSize, Signal
-from PySide6.QtGui import QColor, QIcon
+from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
                                QPushButton, QStyledItemDelegate, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
 from .character_project import thumbnail_path
 from .reference_text import REVIEW_STATES
-from .widgets import NoWheelComboBox
+from .widgets import NoWheelComboBox, white_background_pixmap
 
 
 class _GlyphEdit(QStyledItemDelegate):
@@ -155,10 +155,11 @@ class ReferenceReviewList(QWidget):
             source_item = QTableWidgetItem(f"{name}\n{entry['code']}")
             source_item.setToolTip(f"{Path(source).name} · {entry['code']}（双击定位）")
             thumb = QTableWidgetItem()
+            thumb.setBackground(QColor("white"))
             if self.root and entry.get("thumbnail"):
                 icon_path = thumbnail_path(self.root, Path(source), uid)
                 if icon_path.is_file():
-                    thumb.setIcon(QIcon(str(icon_path)))
+                    thumb.setIcon(QIcon(white_background_pixmap(QPixmap(str(icon_path)), self.table.iconSize())))
             label = self.drafts.get(entry["key"], {}).get("label", entry["label"])
             editor_item = QTableWidgetItem("" if label == "未识别" else label)
             candidate = QTableWidgetItem(entry.get("character", ""))

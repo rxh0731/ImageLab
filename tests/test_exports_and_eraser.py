@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
-from PySide6.QtCore import QPointF
+from PySide6.QtCore import QPoint, QPointF
 from PySide6.QtWidgets import QApplication
 from psd_tools import PSDImage
 
@@ -172,13 +172,49 @@ class ExportAndInteractionTests(unittest.TestCase):
         self.assertEqual(after.pixelColor(ink), before.pixelColor(ink))
         self.assertEqual(view._image_rect(), rect)
 
-        path = desktop.QPainterPath()
-        path.addRect(55, 55, 20, 20)
-        view.erase_paths.append(path)
+        edited = self.image.copy()
+        edited.paste((0, 0, 0, 0), (55, 55, 75, 75))
+        view.update_edited_pixels(edited, [(55, 55, 75, 75)])
         erased = view.grab().toImage()
         self.assertIn(erased.pixelColor(ink).name(), {"#f0f0f0", "#c8c8c8"})
         window.transparent_preview.setChecked(False)
         self.assertEqual(view.grab().toImage().pixelColor(ink).name(), "#ffffff")
+
+    def test_erased_speck_disappears_from_reduced_preview_and_high_resolution_reload(self):
+        window = self.window()
+        view = desktop.ImageView("去背景结果")
+        self.addCleanup(view.close)
+        window.cleaned_view = view
+        view.high_res_replaced.connect(window._restore_edited_preview)
+        view.preserve_preview_alpha = True
+        view.resize(440, 340)
+        image = Image.new("RGBA", (4000, 3000))
+        image.paste((0, 0, 0, 255), (2010, 1500, 2012, 1502))
+        original = self.root / "原初始化图.png"
+        image.save(original)
+        window._edited_image = image
+        # 让杂点紧靠圆形边缘，缩减和屏幕插值后原先会有残影。
+        view.set_preview_image(desktop._decode_preview(image, 2400, True), original)
+        view.preview_uses_reduction = True
+        view.set_coordinate_size(*image.size, 300)
+        view.set_view_state(300, QPointF())
+        point = view._image_rect().center()
+        fringe = point.toPoint() + QPoint(12, 0)
+        self.assertLess(view.grab().toImage().pixelColor(fringe).red(), 255)
+        window.begin_erase()
+        window.erase_processed_stroke(point, point)
+        window.finish_erase()
+        self.assertIsNone(image.getbbox())
+        self.assertEqual(view.grab().toImage().pixelColor(fringe).red(), 255)
+
+        self.assertTrue(view.request_high_res())
+        self.assertTrue(view._high_res_loader.wait(10000))
+        self.app.processEvents()
+        self.assertEqual(view.pixmap.width(), image.width)
+        self.assertEqual(view.pixmap.toImage().pixelColor(2010, 1500).alpha(), 0)
+        self.assertEqual(view.zoom, 300)
+        window.undo_erase()
+        self.assertEqual(view.pixmap.toImage().pixelColor(2010, 1500).alpha(), 255)
 
     def test_format_and_white_layer_options_round_trip_in_templates(self):
         window = self.window()

@@ -1,8 +1,9 @@
-"""在本机使用 PaddleOCR-VL-1.6 识别单字裁切图。"""
+"""在本机使用视觉语言模型识别单字裁切图。"""
 import importlib
 from importlib.util import find_spec
 import math
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -12,6 +13,7 @@ from threading import Lock
 from PIL import Image
 
 from .ocr import MODEL_PATH, ensure_model_asset, is_single_cjk
+from .ocr_model_assets import VISION_ASSETS
 
 _ARTIFACT_URL = ("https://www.modelscope.cn/api/v1/models/PaddlePaddle/PaddleOCR-VL-1.6/"
                  "repo?Revision=master&FilePath=")
@@ -29,13 +31,13 @@ _CONFIG_DIGESTS = {
 }
 
 
-def _prepare_runtime(progress):
-    if find_spec("torch") and find_spec("transformers"):
+def _prepare_runtime(progress, name):
+    if all(find_spec(module) for module in ("torch", "transformers", "torchvision")):
         return
     requirements = Path(__file__).resolve().parent.parent / "requirements-ocr-vl.txt"
     command = [sys.executable, "-m", "pip", "--disable-pip-version-check", "install", "-r", str(requirements)]
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    progress(0, "首次使用 PaddleOCR-VL-1.6，正在安装本地识别运行库")
+    progress(0, f"首次使用 {name}，正在安装本地识别运行库")
     with TemporaryFile() as logs, subprocess.Popen(command, stdout=logs, stderr=subprocess.STDOUT,
                                                     creationflags=flags) as installer:
         try:
@@ -43,16 +45,31 @@ def _prepare_runtime(progress):
                 try:
                     installer.wait(timeout=1)
                 except subprocess.TimeoutExpired:
-                    progress(0, "正在安装 PaddleOCR-VL-1.6 运行库")
+                    progress(0, f"正在安装 {name} 运行库")
             if installer.returncode:
                 logs.seek(0, os.SEEK_END)
                 logs.seek(max(0, logs.tell() - 1800))
                 detail = logs.read().decode("utf-8", errors="replace").strip()
-                raise RuntimeError(f"PaddleOCR-VL-1.6 运行库安装失败。{detail}")
+                raise RuntimeError(f"{name} 运行库安装失败。{detail}")
         finally:
             if installer.poll() is None:
                 installer.terminate()
     importlib.invalidate_caches()
+
+
+def single_character_output(text, model_id):
+    """仅清理模型约定的版式标记，拒绝多字、解释性输出和任意猜选。"""
+    text = text.strip()
+    if model_id == "tongguocr":
+        directions = {"left", "right", "far_left", "far_right", "up", "down", "far_up", "far_down"}
+        text = re.sub(r"<([^<>]+)>", lambda match: "" if all(
+            part in directions for part in match[1].split("|")) else match[0], text).strip()
+    if model_id == "hunyuanocr-1.5":
+        text = re.sub(r"^#{1,6}\s+", "", text).strip()
+        for marker in ("**", "__", "*"):
+            if text.startswith(marker) and text.endswith(marker) and len(text) > len(marker) * 2:
+                text = text[len(marker):-len(marker)].strip()
+    return text if is_single_cjk(text) else ""
 
 
 class VLRecognizer:
@@ -60,35 +77,46 @@ class VLRecognizer:
 
     batch_size = 1
 
-    def __init__(self, weights_digest, progress):
-        _prepare_runtime(progress)
+    def __init__(self, weights_digest, progress, *, model_id="paddleocr-vl-1.6"):
+        from .ocr_models import model_info
+        name = model_info(model_id).name
+        _prepare_runtime(progress, name)
         import torch
         from transformers import AutoModelForImageTextToText, AutoProcessor
 
-        root = MODEL_PATH.parent / "PaddleOCR-VL-1.6"
-        for filename, digest in _CONFIG_DIGESTS.items():
-            ensure_model_asset(root / filename, digest, _ARTIFACT_URL + filename, progress)
+        assets = VISION_ASSETS.get(model_id)
+        self.model_id = model_id
+        self.prompt = assets.prompt if assets else "OCR:"
+        root = MODEL_PATH.parent / (assets.directory if assets else "PaddleOCR-VL-1.6")
+        base = (f"https://huggingface.co/{assets.repository}/resolve/{assets.revision}/"
+                if assets else _ARTIFACT_URL)
+        for filename, digest in (assets.files if assets else _CONFIG_DIGESTS).items():
+            ensure_model_asset(root / filename, digest, base + filename, lambda _, message: progress(0, message))
         filename = "model.safetensors"
-        ensure_model_asset(root / filename, weights_digest, _ARTIFACT_URL + filename, progress)
-        progress(96, "正在加载 PaddleOCR-VL-1.6，首次加载可能需要一些时间")
+        weights_url = assets.weights_source if assets and assets.weights_source else base + filename
+        ensure_model_asset(root / filename, weights_digest, weights_url, progress)
+        progress(96, f"正在加载 {name}，首次加载可能需要一些时间")
         torch.set_num_threads(min(4, os.cpu_count() or 1))
         self.torch = torch
         self.processor = AutoProcessor.from_pretrained(
-            root, local_files_only=True, trust_remote_code=False, backend="pil",
+            root, local_files_only=True, trust_remote_code=False,
+            **({} if model_id == "tongguocr" else {"backend": "pil"}),
         )
         self.model = AutoModelForImageTextToText.from_pretrained(
             root, local_files_only=True, trust_remote_code=False, dtype=torch.float32,
         ).eval()
         self.lock = Lock()
+        self.last_outputs = []
 
     def recognize(self, images):
         results = []
         with self.lock, self.torch.inference_mode():
+            self.last_outputs = []
             for bgr in images:
                 with Image.fromarray(bgr[..., ::-1].copy()) as image:
                     image.thumbnail((384, 384), Image.Resampling.LANCZOS)
                     messages = [{"role": "user", "content": [
-                        {"type": "image", "image": image}, {"type": "text", "text": "OCR:"},
+                        {"type": "image", "image": image}, {"type": "text", "text": self.prompt},
                     ]}]
                     inputs = self.processor.apply_chat_template(
                         messages, add_generation_prompt=True, tokenize=True,
@@ -99,8 +127,10 @@ class VLRecognizer:
                     return_dict_in_generate=True, output_scores=True,
                 )
                 tokens = output.sequences[0, inputs["input_ids"].shape[-1]:]
-                text = self.processor.decode(tokens, skip_special_tokens=True).strip()
-                if not is_single_cjk(text):
+                raw = self.processor.decode(tokens, skip_special_tokens=True).strip()
+                self.last_outputs.append(raw)
+                text = single_character_output(raw, self.model_id)
+                if not text:
                     results.append(("", 0.0))
                     continue
                 special = self.processor.tokenizer.all_special_ids

@@ -18,12 +18,13 @@ from .desktop import (ImageView, PreviewFilenameLabel, _open_preview_image, _pre
                       build_preview_panel, choose_directory, fit_view_icon)
 from .exporting import read_dpi, read_text_image
 from .library_project import (ALGORITHMS, SUFFIXES, algorithm, algorithm_info, algorithm_parameters,
-                              algorithm_users, register_algorithm, save_algorithm_parameters)
+                              algorithm_users, published_binding, register_algorithm, running_binding,
+                              save_algorithm_parameters)
 from .library_ui import button, card, heading, spin
 from .ocr_models import DEFAULT_MODEL, model_info, recognize_regions as recognize_with_model
 from .timing import write_timing
 from .diagnostics import DiagnosticRun, task_checkpoint
-from .widgets import NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox
+from .widgets import NoWheelComboBox, NoWheelDoubleSpinBox, PageJumpSpinBox
 
 STAGES = ("cleanup", "characters", "ocr")
 NAMES = {"cleanup": "抠图", "characters": "分字", "ocr": "文字识别"}
@@ -152,6 +153,7 @@ class AlgorithmAdjustmentPage(QWidget):
         self.sample_directory = None
         self.sample_files = []
         self.sample_index = -1
+        self._position_restore = None
         self.cleaned = None
         self.regions = None
         self.recognized = None
@@ -196,6 +198,7 @@ class AlgorithmAdjustmentPage(QWidget):
             settings_layout.addWidget(self._build_stage(stage))
         settings_layout.addStretch()
         scroll = QScrollArea()
+        self.settings_scroll = scroll
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -237,12 +240,8 @@ class AlgorithmAdjustmentPage(QWidget):
         jump_layout.setSpacing(4)
         jump_label = QLabel("跳至", alignment=Qt.AlignmentFlag.AlignCenter)
         jump_label.setFixedSize(38, 36)
-        self.sample_jump = NoWheelSpinBox()
+        self.sample_jump = PageJumpSpinBox()
         self.sample_jump.setRange(1, 1)
-        self.sample_jump.setFixedSize(106, 36)
-        self.sample_jump.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.sample_jump.setKeyboardTracking(False)
-        self.sample_jump.setToolTip("输入图片序号后按 Enter 跳转")
         self.sample_jump.editingFinished.connect(self._jump_to_sample)
         jump_label.setBuddy(self.sample_jump)
         jump_layout.addWidget(jump_label)
@@ -387,10 +386,42 @@ class AlgorithmAdjustmentPage(QWidget):
 
     def open(self, libraries):
         self.libraries = Path(libraries)
+        state = self._position_restore or {}
         for stage in self.algorithms:
-            self._populate_algorithms(stage)
-        self._expand("cleanup", True)
+            self._populate_algorithms(stage, state.get("algorithms", {}).get(stage))
+        expanded = state.get("expanded", "cleanup")
+        self._expand(expanded if expanded in self.details else "cleanup", True)
+        from .workspace_position import restore_scroll
+        restore_scroll(self.settings_scroll, state.get("scroll", 0))
+        directory = state.get("directory")
+        if directory and Path(directory).is_dir():
+            self.sample_directory = Path(directory)
+            with QSignalBlocker(self.sample_recursive):
+                self.sample_recursive.setChecked(bool(state.get("recursive", False)))
+            self._update_sample_path()
+            self.scan_samples()
+        else:
+            self._position_restore = None
         self._refresh()
+
+    def set_position_restore(self, state):
+        self._position_restore = state if isinstance(state, dict) else None
+
+    def capture_position(self):
+        from .workspace_position import view_position
+        state = {"directory": str(self.sample_directory) if self.sample_directory else "",
+                "recursive": self.sample_recursive.isChecked(),
+                "sample": str(self.sample) if self.sample else (self._position_restore or {}).get("sample", ""),
+                "index": self.sample_index,
+                "view": view_position(self.original_view),
+                "algorithms": {stage: combo.currentData() for stage, combo in self.algorithms.items()},
+                "expanded": next((stage for stage, (toggle, _) in self.details.items() if toggle.isChecked()), "cleanup"),
+                "scroll": self.settings_scroll.verticalScrollBar().value()}
+        if self.sample is None and self._position_restore:
+            for key in ("sample", "index", "view"):
+                if key in self._position_restore:
+                    state[key] = self._position_restore[key]
+        return state
 
     def _populate_algorithms(self, stage, identity=None):
         combo = self.algorithms[stage]
@@ -664,7 +695,12 @@ class AlgorithmAdjustmentPage(QWidget):
         algorithm_id = self.algorithms[stage].currentData()
         algorithm_name = (algorithm_info(stage, algorithm_id)[0]
                           if algorithm_id else model_info(params.get("ocr_model_id", DEFAULT_MODEL)).name)
-        cache_values = {"algorithm": algorithm_id, **params}
+        try:
+            binding = running_binding(stage, published_binding(stage, algorithm_id, "样图试验", params))
+        except (OSError, ValueError) as exc:
+            self.status.setText(str(exc))
+            return
+        cache_values = {"binding": binding}
         if stage == "ocr":
             cache_values["characters_algorithm"] = self.algorithms["characters"].currentData()
             cache_values["regions"] = self._region_signature(self.regions)
@@ -704,7 +740,8 @@ class AlgorithmAdjustmentPage(QWidget):
                 return cleaned, load_preview(cleaned, alpha=True)
         else:
             path = self.cleaned
-            implementation = algorithm("characters", self.algorithms["characters"].currentData())
+            implementation = (algorithm("characters", self.algorithms["characters"].currentData())
+                              if stage == "characters" else None)
             regions = deepcopy(self.regions) if stage == "ocr" else None
 
             def job(task):
@@ -715,8 +752,7 @@ class AlgorithmAdjustmentPage(QWidget):
                         task.report(15, "正在划分单字")
                         return segment_page_regions(image, params["reading_order"], implementation, params) or []
                     recognize_with_model(image, regions, params["ocr_threshold"], task.report,
-                                         model_id=params.get("ocr_model_id", DEFAULT_MODEL),
-                                         default_recognize=implementation.recognize_regions)
+                                         model_id=params.get("ocr_model_id", DEFAULT_MODEL))
                     return regions
         self._start(stage, job, source=source, algorithm_name=algorithm_name,
                     parameters=params, cache_key=cache_key)
@@ -794,6 +830,10 @@ class AlgorithmAdjustmentPage(QWidget):
             if stage == "sample":
                 self.sample = path
                 self.reset_views()
+                if self._position_restore:
+                    from .workspace_position import restore_view
+                    restore_view(self.original_view, self._position_restore.get("view"))
+                    self._position_restore = None
                 position = f"第 {self.sample_index + 1} / {len(self.sample_files)} 张" \
                     if self.sample_index >= 0 else ""
                 relative = path.relative_to(self.sample_directory) \
@@ -848,7 +888,11 @@ class AlgorithmAdjustmentPage(QWidget):
             self._refresh()
             self.leave_callback()
         elif stage == "scan" and self.sample_files:
-            self.load_sample(self.sample_files[0], index=0)
+            from .workspace_position import position_index
+            state = self._position_restore or {}
+            index = next((i for i, path in enumerate(self.sample_files) if str(path) == state.get("sample")),
+                         position_index(state.get("index"), len(self.sample_files)))
+            self.load_sample(self.sample_files[index], index=index)
         else:
             self._refresh()
 
@@ -935,7 +979,7 @@ class AlgorithmAdjustmentPage(QWidget):
         row.addWidget(QLabel("保存对象"))
         row.addWidget(self.save_stage)
         row.addStretch()
-        row.addWidget(button("更新当前算法", lambda: self._save_algorithm(False)))
+        row.addWidget(button("发布新版本", lambda: self._save_algorithm(False)))
         row.addWidget(button("另存为新算法", self._show_copy))
         row.addWidget(button("取消", self.save_panel.hide))
         layout.addLayout(row)
@@ -982,7 +1026,8 @@ class AlgorithmAdjustmentPage(QWidget):
                 action = "保存后可能需要重新执行单字提取。"
             else:
                 action = "保存后可能需要重新执行文字识别。"
-            self.save_notice.setText(f"「{name}」使用中的字库 {'、'.join(users)}。{action}已建字库会保留原参数，可在字库设置中载入新参数。")
+            self.save_notice.setText(f"正在使用「{name}」的字库：{'、'.join(users)}。字库仍使用已绑定版本。"
+                                     f"在字库设置中切换到新版本后，{action}")
         else:
             label = NAMES[stage]
             self.save_notice.setText(f"目前没有字库使用「{name}」的{label}设置。")
@@ -1003,7 +1048,8 @@ class AlgorithmAdjustmentPage(QWidget):
                 identity = register_algorithm(target_stage, self.copy_name.text(), identity, params)
                 self._populate_algorithms(target_stage, identity)
             else:
-                save_algorithm_parameters(target_stage, identity, params)
+                identity = save_algorithm_parameters(target_stage, identity, params)
+                self._populate_algorithms(target_stage, identity)
         except (OSError, ValueError) as exc:
             self.save_notice.setText(f"保存失败。{exc}")
             return

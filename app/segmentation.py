@@ -36,6 +36,7 @@ class CharacterRegion:
     polygon: list | None = None
     boundary_edited: bool = False
     ocr_pending: bool = False
+    segmentation_reviewed: bool = False
 
     @property
     def area(self) -> int:
@@ -776,83 +777,10 @@ def segment_characters(alpha: np.ndarray, reading_order: str = "vertical_rl") ->
 
 def recognize_regions(image: Image.Image, regions: list[CharacterRegion], min_score: float = 0.50,
                       progress_callback=None, *, engine=None, model_name=None, retry_low_confidence=True) -> bool:
-    """
-    使用所选模型识别，按置信度和校对规则接受候选。
-    识别失败交给桌面任务报告。
-    变换仅施加于临时识别裁切图。
-    """
-    from .ocr import get_recognizer, is_single_cjk, prepare_character, MODEL_NAME
-    from .diagnostics import task_checkpoint
-    from time import perf_counter
-
-    if not regions:
-        return True
-
-    def progress(value, message):
-        if progress_callback:
-            progress_callback(value, message)
-
-    setup_started = perf_counter()
-    task_checkpoint("准备文字识别模型", 模型=model_name or MODEL_NAME, 字框数=len(regions))
-    if engine is None:
-        engine = get_recognizer(lambda value, message: progress(int(value * 0.18), message))
-    model_name = model_name or MODEL_NAME
-    task_checkpoint("文字识别模型就绪", 模型=model_name,
-                    准备耗时秒=round(perf_counter() - setup_started, 3),
-                    批大小=engine.batch_size, 推理线程数=getattr(engine, "inference_threads", None))
-
-    def run_pass(indices, mode, start, span):
-        found = {}
-        crop_seconds = recognize_seconds = 0.0
-        task_checkpoint("开始识别轮次", 模型=model_name, 裁图方式=mode, 字框数=len(indices))
-        for offset in range(0, len(indices), engine.batch_size):
-            selected = indices[offset:offset + engine.batch_size]
-            images, owners = [], []
-            started = perf_counter()
-            for index in selected:
-                candidate = prepare_character(image, regions[index], mode)
-                if candidate is not None:
-                    images.append(candidate)
-                    owners.append(index)
-            crop_seconds += perf_counter() - started
-            if images:
-                started = perf_counter()
-                predictions = engine.recognize(images)
-                recognize_seconds += perf_counter() - started
-                if len(predictions) != len(owners):
-                    raise RuntimeError("文字识别引擎返回的结果数量不正确")
-                found.update(zip(owners, predictions))
-            done = min(offset + engine.batch_size, len(indices))
-            progress(start + int(span * done / max(1, len(indices))),
-                     f"{model_name}：{'识别' if mode == 'square' else '复核'} {done}/{len(indices)} 个文字")
-        task_checkpoint("识别轮次完成", 模型=model_name, 裁图方式=mode, 字框数=len(indices),
-                        已送入识别字数=len(found), 裁图耗时秒=round(crop_seconds, 3),
-                        引擎耗时秒=round(recognize_seconds, 3))
-        return found
-
-    best = run_pass(list(range(len(regions))), "square", 18, 48 if retry_low_confidence else 82)
-    # 只对低置信结果用相同模型重试。
-    # 保留原字框四周的空白有助于识别离散或较细的笔画。
-    pending = [i for i in range(len(regions))
-               if not is_single_cjk(best.get(i, ("", 0.0))[0]) or best.get(i, ("", 0.0))[1] < 0.90]
-    for mode, start in (("cell", 66), ("tight", 82)) if retry_low_confidence else ():
-        alternatives = run_pass(pending, mode, start, 16)
-        for index, (text, score) in alternatives.items():
-            old_text, old_score = best.get(index, ("", 0.0))
-            # 置信度只略有差异时，保留首选字形，避免误换成生僻字或异体字。
-            if is_single_cjk(text) and (not is_single_cjk(old_text)
-                    or text == old_text and score > old_score or score > old_score + 0.04):
-                best[index] = (text, score)
-
-    for index, region in enumerate(regions):
-        text, score = best.get(index, ("", 0.0))
-        if is_single_cjk(text) and np.isfinite(score) and score >= min_score:
-            # 字典原生支持繁体字与异体字，保留歧义字形的原识别结果。
-            region.label = text
-            region.recognition_score = score
-            region.status = "已确认"
-    progress(100, f"{model_name}：文字识别完成")
-    return True
+    """兼容旧调用入口，统一交给公共识别流程。"""
+    from .ocr_pipeline import recognize_regions as recognize
+    return recognize(image, regions, min_score, progress_callback, engine=engine,
+                     model_name=model_name, retry_low_confidence=retry_low_confidence)
 
 
 def crop_character(image: Image.Image, region: CharacterRegion, margin: int = 8) -> Image.Image:

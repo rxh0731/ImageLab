@@ -88,6 +88,7 @@ class GlyphCoordinationStage(QWidget):
         self.current = None
         self.space = False
         self._wall_rows = GlyphWall.ROWS
+        self._position_restore = None
         self.inventory_generation = self.preview_generation = 0
         self.grid_size = (600, 600)
         self.build_layout()
@@ -246,6 +247,9 @@ class GlyphCoordinationStage(QWidget):
         for mapping in (self.records, self.saved, self.drafts, self.cache, self.baselines, self.past, self.future):
             mapping.clear()
         self.indices, self.mode, self.current = [0, 0, 0], 0, None
+        restore = self._position_restore or {}
+        from .workspace_position import position_index
+        self.mode = position_index(restore.get("mode"), 3)
         self.update_list()
         self.show_page()
 
@@ -282,8 +286,41 @@ class GlyphCoordinationStage(QWidget):
             self.groups.extend((row, items) for items in pages)
         self.update_list()
         self.show_page()
+        self._restore_position_after_load()
         if issues:
             self.state(f"{len(issues)} 项需要核对 · {issues[0]}")
+
+    def set_position_restore(self, state):
+        self._position_restore = state if isinstance(state, dict) else None
+
+    def capture_position(self):
+        current_uid = self.current.uid if self.current else ""
+        return {"mode": self.mode, "page": self.indices[self.mode], "selected": current_uid,
+                "list": self.list.currentRow(), "scroll": self.wall_scroll.verticalScrollBar().value(),
+                "pan": [float(self.wall.pan.x()), float(self.wall.pan.y())]}
+
+    def _restore_position_after_load(self):
+        from .workspace_position import position_index, restore_scroll
+        state, self._position_restore = self._position_restore, None
+        if not state:
+            return
+        mode = position_index(state.get("mode"), 3)
+        self.mode = mode
+        self._sync_mode_controls()
+        self.update_list()
+        pages = self.pages()
+        if pages:
+            self.indices[mode] = position_index(state.get("page"), len(pages))
+            self.show_page()
+        selected = state.get("selected")
+        if selected:
+            self._select_in_mode(selected)
+        pan = state.get("pan", [0, 0])
+        from .workspace_position import decode_view
+        position = decode_view({"zoom": 1, "pan": pan})
+        if position:
+            self.wall.set_pan(position[1])
+        restore_scroll(self.wall_scroll, state.get("scroll", 0))
 
     def pages(self):
         return (self.groups, self.all_pages, self.row_pages)[self.mode]

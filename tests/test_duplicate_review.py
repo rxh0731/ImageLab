@@ -1,5 +1,6 @@
 """验证复制字形的微小修整、进度反馈和保留决定。"""
 import os
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -13,7 +14,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from app.character_project import fingerprint
-from app.duplicate_matching import scan_duplicate_groups
+from app.duplicate_matching import DuplicateScanCache, scan_duplicate_groups
 from app.duplicate_review import DuplicateReviewStage
 from app.library_project import Glyph, LibraryProject, write_json
 
@@ -71,17 +72,52 @@ class DuplicateReviewTests(unittest.TestCase):
         self.assertTrue(groups[0]["near"])
         self.assertEqual([entry["uid"] for entry in groups[0]["entries"]], ["1", "2", "3"])
 
+    def test_rescan_reuses_unchanged_files_and_rejects_stale_fingerprints(self):
+        glyphs = self.glyphs[:2]
+        cache = DuplicateScanCache()
+        baseline = scan_duplicate_groups(glyphs, lambda *_: None, cache=cache)
+        with patch("app.duplicate_matching._read_pixels", side_effect=AssertionError("不应重复解码")):
+            self.assertEqual(scan_duplicate_groups(glyphs, lambda *_: None, cache=cache), baseline)
+        with Image.new("RGBA", (20, 20), (255, 0, 0, 255)) as changed:
+            changed.save(glyphs[1].path)
+        groups, failures = scan_duplicate_groups(glyphs, lambda *_: None, cache=cache)
+        self.assertEqual((groups, failures), ([], 1))
+        refreshed = [glyphs[0], replace(glyphs[1], file_fingerprint=fingerprint(glyphs[1].path))]
+        from app.duplicate_matching import _read_pixels
+        with patch("app.duplicate_matching._read_pixels", wraps=_read_pixels) as read:
+            self.assertEqual(scan_duplicate_groups(refreshed, lambda *_: None, cache=cache), ([], 0))
+        self.assertEqual(read.call_count, 1)
+
+    def test_damaged_duplicate_decisions_do_not_silently_restore_excluded_glyphs(self):
+        path = self.project.metadata / "重复字形检查.json"
+        for text in ('{', '[]', '{"groups": []}', '{"groups": {"一": null}}'):
+            with self.subTest(text=text):
+                path.write_text(text, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "重复字形检查记录"):
+                    self.project.duplicate_excluded_uids()
+
+    def test_damaged_decisions_block_scan_and_preserve_the_original_record(self):
+        path = self.project.metadata / "重复字形检查.json"
+        path.write_text("{", encoding="utf-8")
+        stage = DuplicateReviewStage(None)
+        self.addCleanup(stage.close)
+        stage.load(self.project)
+        self.wait_for(lambda: stage.task is None)
+        self.assertIn("检查失败", stage.status.text())
+        stage.confirm_group()
+        self.assertEqual(path.read_text(encoding="utf-8"), "{")
+
     def test_scan_progress_and_reviewed_copy_selection(self):
         stage = DuplicateReviewStage(None)
         self.addCleanup(stage.close)
         stage.show()
         release = Event()
 
-        def scan(glyphs, report):
+        def scan(glyphs, report, **kwargs):
             report(65, "正在比较笔画")
             if not release.wait(4):
                 raise RuntimeError("测试等待超时")
-            return scan_duplicate_groups(glyphs, report)
+            return scan_duplicate_groups(glyphs, report, **kwargs)
 
         exact, _ = scan_duplicate_groups(self.glyphs[:2], lambda *_: None)
         write_json(self.project.metadata / "重复字形检查.json", {"groups": {

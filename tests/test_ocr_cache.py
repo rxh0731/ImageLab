@@ -2,10 +2,13 @@ from collections import OrderedDict
 from threading import Lock
 import unittest
 from unittest.mock import Mock
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
 from app.ocr import CharacterRecognizer
+from app.ocr_cache import OCRDiskCache
 
 
 class OCRPredictionCacheTests(unittest.TestCase):
@@ -15,6 +18,7 @@ class OCRPredictionCacheTests(unittest.TestCase):
         self.engine.lock = Lock()
         self.engine.input_name = "input"
         self.engine.characters = ["blank", "字", "法", " "]
+        self.engine.model_name = "测试模型"
         self.engine._prediction_cache = OrderedDict()
         self.engine._prediction_cache_hits = 0
         self.engine.session.run.side_effect = self.predict
@@ -57,6 +61,54 @@ class OCRPredictionCacheTests(unittest.TestCase):
         self.engine.recognize([self.images[0], wide])
         self.assertEqual(self.engine.session.run.call_count, 3)
         self.assertGreater(self.engine.session.run.call_args.args[1]["input"].shape[-1], 320)
+
+    def test_entire_batch_identity_prevents_mixing_old_predictions(self):
+        self.engine.recognize(self.images)
+        self.images[1] = np.zeros((60, 60, 3), np.uint8)
+        self.engine.recognize(self.images)
+        self.images[2] = np.zeros((60, 60, 3), np.uint8)
+        self.engine.recognize(self.images)
+        self.images[1] = np.full((60, 60, 3), 70, np.uint8)
+        self.engine.recognize(self.images)
+        self.assertEqual(self.engine.session.run.call_count, 4)
+
+    def test_persistent_cache_survives_runtime_restart_and_respects_model_version(self):
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / "cache.sqlite3"
+            cache = OCRDiskCache(path, ("模型一", "版本一"))
+            self.engine._disk_cache = cache
+            expected = self.engine.recognize(self.images)
+            cache.close()
+            self.engine.clear_prediction_cache()
+            self.engine._disk_cache = OCRDiskCache(path, ("模型一", "版本一"))
+            self.assertEqual(self.engine.recognize(self.images), expected)
+            self.assertEqual(self.engine.session.run.call_count, 1)
+            self.engine._disk_cache.close()
+            self.engine.clear_prediction_cache()
+            self.engine._disk_cache = OCRDiskCache(path, ("模型二", "版本一"))
+            self.engine.recognize(self.images)
+            self.assertEqual(self.engine.session.run.call_count, 2)
+            self.engine._disk_cache.close()
+
+    def test_corrupt_cache_falls_back_to_inference(self):
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / "cache.sqlite3"
+            path.write_bytes("损坏缓存".encode())
+            self.engine._disk_cache = OCRDiskCache(path, ("模型", "版本"))
+            self.assertEqual(len(self.engine.recognize(self.images)), 4)
+            self.assertEqual(self.engine.session.run.call_count, 1)
+            self.engine._disk_cache.close()
+
+    def test_invalid_persisted_scores_and_wrong_counts_are_not_used(self):
+        with TemporaryDirectory() as temporary:
+            cache = OCRDiskCache(Path(temporary) / "cache.sqlite3", ("模型",))
+            cache.put(b"a", (1, 3, 48, 320), [("字", float("nan"))])
+            self.assertIsNone(cache.get(b"a", (1, 3, 48, 320)))
+            cache.put(b"a", (1, 3, 48, 320), [("字", .98)])
+            with cache._connection:
+                cache._connection.execute("UPDATE predictions SET value='[]'")
+            self.assertIsNone(cache.get(b"a", (1, 3, 48, 320)))
+            cache.close()
 
     def test_inference_failures_are_not_cached_and_can_be_retried(self):
         self.engine.session.run.side_effect = RuntimeError("推理失败")

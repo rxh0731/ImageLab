@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 from threading import Lock
+from time import perf_counter
 from urllib.request import urlopen
 
 import cv2
@@ -110,6 +111,14 @@ def is_single_cjk(text: str) -> bool:
             or value == 0x3007)
 
 
+def prepare_saved_character(path, mode="square"):
+    """读取已提取的单字，沿用统一识别预处理和多轮复核。"""
+    from .exporting import read_text_image
+    from .segmentation import CharacterRegion
+    with read_text_image(path) as glyph:
+        return prepare_character(glyph, CharacterRegion(0, 0, glyph.width, glyph.height), mode)
+
+
 def prepare_character(image: Image.Image, region, mode: str = "square") -> np.ndarray | None:
     """生成 BGR 格式的正向识别副本，并按比例留白。"""
     from .segmentation import crop_character
@@ -167,6 +176,10 @@ class CharacterRecognizer:
             self.prediction_cache_limit = 8192
         self._prediction_cache = OrderedDict()
         self._prediction_cache_hits = 0
+        from .ocr_cache import OCRDiskCache
+        self._disk_cache = OCRDiskCache(
+            Path(__file__).resolve().parent.parent / ".preview_cache" / "ocr-results.sqlite3",
+            (model_sha256, self.runtime_version, self.inference_threads, "bgr48-ctc-v2"))
         inputs = self.session.get_inputs()
         outputs = self.session.get_outputs()
         dictionary = self.session.get_modelmeta().custom_metadata_map.get("character", "")
@@ -195,22 +208,35 @@ class CharacterRecognizer:
                 target -= 1.0
             try:
                 with self.lock:
-                    # 保留原有批次形状和预处理方式。
-                    # 若缓存仅部分命中，仍执行完整原始批次，以保持数值结果。
-                    keys = [(len(batch), width, index, hashlib.sha256(sample.tobytes()).digest())
-                            for index, sample in enumerate(normalized)]
+                    # 完整批次共同决定缓存身份，防止更换同批其他字后混用旧结果。
+                    batch_digest = hashlib.sha256(memoryview(normalized)).digest()
+                    keys = [(normalized.shape, batch_digest, index) for index in range(len(batch))]
                     cached = [self._prediction_cache.get(key) for key in keys]
+                    disk = getattr(self, "_disk_cache", None)
+                    if not all(value is not None for value in cached) and disk is not None:
+                        restored = disk.get(batch_digest, normalized.shape)
+                        if restored is not None:
+                            cached = restored
                     if all(value is not None for value in cached):
                         decoded = cached
                         self._prediction_cache_hits += len(batch)
                     else:
+                        from .diagnostics import task_checkpoint
+                        started = perf_counter()
                         predictions = self.session.run(None, {self.input_name: normalized})[0]
+                        inference_seconds = perf_counter() - started
+                        started = perf_counter()
                         decoded = decode_ctc(predictions, self.characters)
                         if len(decoded) != len(batch):
                             raise RuntimeError("文字识别引擎返回的结果数量不正确")
+                        task_checkpoint("识别模型批次完成", 模型=self.model_name, 输入尺寸=normalized.shape,
+                                        推理耗时秒=round(inference_seconds, 4),
+                                        解码耗时秒=round(perf_counter() - started, 4))
+                        if disk is not None:
+                            disk.put(batch_digest, normalized.shape, decoded)
+                    if all(math.isfinite(item[1]) for item in decoded):
                         for key, value in zip(keys, decoded):
-                            if math.isfinite(value[1]):
-                                self._prediction_cache[key] = value
+                            self._prediction_cache[key] = value
                     for key in keys:
                         if key in self._prediction_cache:
                             self._prediction_cache.move_to_end(key)

@@ -8,9 +8,10 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from app.character_project import fingerprint, load_record, save_record, sync_exports, thumbnail_path
+from app.character_project import fingerprint, load_record, record_path, save_record, sync_exports, thumbnail_path
+from app import library_project
 from app.exporting import export_image, read_dpi
-from app.library_project import (ALGORITHMS, LEGACY_ALGORITHM_ALIASES, LibraryProject,
+from app.library_project import (ALGORITHMS, LEGACY_ALGORITHM_ALIASES, Glyph, LibraryProject,
                                  algorithm_info, bound_algorithm, digest_file, write_json)
 from app.library_render import ExportNaming, TRANSFORM, export_library, plan_library_export, render_glyph
 
@@ -42,7 +43,8 @@ class LibraryProjectTests(unittest.TestCase):
     def test_named_algorithm_catalog_and_legacy_names(self):
         self.assertEqual(
             [title for title, _ in ALGORITHMS["cleanup"].values()],
-            ["抠图算法-谢福平手书", "抠图算法-泰山金刚经", "抠图算法-谢福平手书（旧版）",
+            ["抠图算法-谢福平手书", "抠图算法-谢福平手书（边缘清理）",
+             "抠图算法-谢福平手书（边缘与散点清理）", "抠图算法-泰山金刚经", "抠图算法-谢福平手书（旧版）",
              "抠图算法-摩诃般若"],
         )
         self.assertEqual(
@@ -103,6 +105,50 @@ class LibraryProjectTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "实现"):
             bound_algorithm("cleanup", {**binding, "implementation_sha256": "unexpected"})
 
+    def test_algorithm_release_keeps_old_parameters_and_reports_only_affected_pages(self):
+        self.write_source("原图.png")
+        project = self.create()
+        stage = "characters"
+        old = project.data["bindings"][stage]
+        identity = old["algorithm"]
+        initial_params = library_project.algorithm_parameters(stage, identity)
+        with (patch.object(library_project, "ALGORITHM_CATALOG_FILE", self.root / "算法目录.json"),
+              patch.object(library_project, "ALGORITHMS", deepcopy(ALGORITHMS)),
+              patch.object(library_project, "ALGORITHM_DEFAULT_PARAMS", deepcopy(library_project.ALGORITHM_DEFAULT_PARAMS)),
+              patch.object(library_project, "ALGORITHM_RELEASES", deepcopy(library_project.ALGORITHM_RELEASES))):
+            params = {**initial_params, "minimum_ink_scale": 1.25}
+            revision = library_project.save_algorithm_parameters(stage, identity, params)
+            self.assertNotEqual(revision, identity)
+            self.assertEqual(library_project.latest_algorithm(stage, identity), revision)
+            self.assertEqual(library_project.algorithm_parameters(stage, identity), initial_params)
+            self.assertEqual(project.data["bindings"][stage], old)
+            project.update_settings(project.name, project.spec, {stage: {**old, "algorithm": revision, "params": params}})
+            project = LibraryProject(project.directory)
+            self.assertEqual(project.extraction_updates({"algorithm_binding": old}), [stage])
+            override = {**old, "scope": "page"}
+            self.assertEqual(project.extraction_updates({"algorithm_binding": override}), [])
+            self.assertEqual(project.page_binding(stage, {"algorithm_binding": override}), override)
+            new = project.data["bindings"][stage]
+            self.assertEqual(library_project.running_binding(stage, new), new)
+            with self.assertRaisesRegex(ValueError, "运行版本"):
+                library_project.running_binding(stage, {**new, "postprocess_version": -1})
+
+    def test_ocr_settings_keep_reference_and_warn_only_when_relevant_parameters_change(self):
+        self.write_source("原图.png")
+        project = self.create()
+        old = project.data["bindings"]["ocr"]
+        record = {"recognition_binding": old}
+        reference = self.root / "经文.txt"
+        project.set_reference_text(reference)
+        self.assertEqual(project.extraction_updates(record), [])
+        project.update_settings(project.name, project.spec, {"ocr": {**old, "template": "仅改名称"}})
+        self.assertEqual(project.extraction_updates(record), [])
+        project.update_settings(project.name, project.spec, {"ocr": {**old, "params": {**old["params"],
+                                                                                         "review_characters": "正法"}}})
+        project = LibraryProject(project.directory)
+        self.assertEqual(project.data["reference_text"], str(reference))
+        self.assertEqual(project.extraction_updates(record), ["ocr"])
+
     def test_bindings_with_pretranslation_source_digests_remain_valid(self):
         old_digests = {
             "cleanup": "69dcac34ba1150e18cd2ea78b71cf6e93f9bc71fb4e3c813df15d18180a913df",
@@ -140,9 +186,9 @@ class LibraryProjectTests(unittest.TestCase):
             self.assertAlmostEqual(image.info["dpi"][0], 300, delta=.0127)
         self.assertTrue(project.cleanup_record(original)["manual"])
         from app.baseline_v1 import segmentation
-        with patch.object(segmentation, "recognize_regions") as recognize:
+        with patch("app.character_project.recognize_with_model") as recognize:
             image, record = project.analyze(page, "vertical_rl", lambda *_: None, lambda: False)
-        self.assertEqual(recognize.call_args.kwargs["min_score"], .70)
+        self.assertEqual(recognize.call_args.args[2], .70)
         self.assertEqual(len(record["regions"]), 1)
         record["regions"][0].update(label="一", status="已确认")
         with image:
@@ -275,7 +321,7 @@ class LibraryProjectTests(unittest.TestCase):
             pixels.save(source)
         project = self.create()
         from app.baseline_v1 import segmentation
-        with patch.object(segmentation, "recognize_regions"):
+        with patch("app.character_project.recognize_with_model"):
             image, record = project.analyze(source, "vertical_rl", lambda *_: None, lambda: False)
             with image:
                 self.assertEqual(len(record["regions"]), 1)
@@ -303,3 +349,76 @@ class LibraryProjectTests(unittest.TestCase):
                     project.save_initialized(original, image, (300, 300), provenance, True)
         self.assertEqual(project.cleanup_record(original), record)
         self.assertEqual((digest_file(result), digest_file(project.working_result(original))), before)
+
+    def test_review_initialized_keeps_provenance_and_requires_saved_result(self):
+        self.write_source("一.jpg")
+        project = self.create()
+        original, = project.originals
+        with self.assertRaisesRegex(ValueError, "保存初始化结果"):
+            project.review_initialized(original)
+        provenance = project.cleanup_provenance(project.cleanup_parameters())
+        with Image.new("RGBA", (35, 40), (17, 35, 41, 255)) as image:
+            result = project.save_initialized(original, image, (300, 300), provenance, True)
+        record = project.cleanup_record(original)
+        record["source"] = {"size": 0, "mtime_ns": 0}
+        write_json(project.metadata / "初始化记录" / f"{original.name}.json", record)
+        before = digest_file(result), fingerprint(result)
+        project.review_initialized(original)
+        self.assertEqual(project.cleanup_record(original), {**record, "reviewed": True})
+        self.assertEqual(project.cleanup_state(original), "已审核 · 旧结果")
+        self.assertEqual((digest_file(result), fingerprint(result)), before)
+
+    def test_damaged_review_records_do_not_abort_library_glyph_inventory(self):
+        for index, name in enumerate(("甲.jpg", "乙.jpg", "丙.jpg")):
+            self.write_source(name, (38 + index * 20, 42, 47))
+        project = self.create()
+        for original in project.originals:
+            page = project.result_path(original)
+            glyph_path = project.characters / page.stem / "法.png"
+            glyph_path.parent.mkdir(parents=True)
+            with Image.new("RGBA", (20, 20), (10, 20, 30, 255)) as pixels:
+                pixels.save(page)
+                pixels.save(glyph_path)
+            record = {"version": 1, "source": str(page.resolve()), "fingerprint": fingerprint(page),
+                      "regions": [{"uid": page.stem, "label": "法", "status": "已确认"}],
+                      "exports": {page.stem: {"name": glyph_path.name,
+                                              "file_fingerprint": fingerprint(glyph_path)}}}
+            if page.stem == "乙":
+                record["exports"] = []
+            save_record(project.characters, record)
+            if page.stem == "甲":
+                record_path(project.characters, page).write_text("{", encoding="utf-8")
+        issues = []
+        self.assertEqual([glyph.page for glyph in project.glyphs(issues)], ["丙.png"])
+        self.assertEqual(len(issues), 2)
+        self.assertTrue(all(any(message.startswith(f"{name}.png") for message in issues) for name in ("甲", "乙")))
+
+    def test_coordination_publication_failure_preserves_previous_image_and_record(self):
+        self.write_source("一.jpg")
+        project = self.create()
+        extracted = project.characters / "法.png"
+        with Image.new("RGBA", (24, 24), (10, 20, 30, 255)) as pixels:
+            pixels.save(extracted)
+        glyph = Glyph("one", "法", "一.png", extracted, "已确认", file_fingerprint=fingerprint(extracted))
+        record_file = project.metadata / "统一记录" / "one.json"
+        original_replace = Path.replace
+
+        def fail_record_publish(path, target):
+            if target == record_file:
+                raise PermissionError("模拟统一记录不可提交")
+            return original_replace(path, target)
+
+        with Image.new("RGBA", (32, 32), (20, 30, 40, 255)) as pixels:
+            with patch.object(Path, "replace", fail_record_publish):
+                with self.assertRaises(PermissionError):
+                    project.save_coordinated(glyph, pixels, {"layout": 2}, (32, 32))
+            self.assertFalse((project.coordinated / "one.png").exists())
+            project.save_coordinated(glyph, pixels, {"layout": 2}, (32, 32))
+            output = project.coordinated_path(glyph)
+            before = output.read_bytes(), record_file.read_bytes()
+            pixels.paste((80, 90, 100, 255), (0, 0, 32, 32))
+            with patch.object(Path, "replace", fail_record_publish):
+                with self.assertRaises(PermissionError):
+                    project.save_coordinated(glyph, pixels, {"layout": 2}, (32, 32))
+            self.assertEqual(project.coordinated_path(glyph), output)
+            self.assertEqual((output.read_bytes(), record_file.read_bytes()), before)

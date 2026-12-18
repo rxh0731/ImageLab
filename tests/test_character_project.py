@@ -5,6 +5,7 @@ from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import time
 import unittest
 from unittest.mock import patch
@@ -17,7 +18,7 @@ from PySide6.QtTest import QTest
 
 from app.character_project import (CharacterCancelled, analyze_page, fingerprint,
     load_record, page_files, regions_from_record, save_record, source_resolution, sync_exports, needs_export_pixels,
-    refresh_record_geometry, write_thumbnails)
+    refresh_record_geometry, write_thumbnails, segment_page_regions)
 from app.segmentation import CharacterRegion, effective_character_image, trim_character_transparency
 from app.exporting import read_dpi, read_text_image, read_layered_tiff
 from app import desktop
@@ -207,6 +208,75 @@ class CharacterProjectTests(unittest.TestCase):
                          progress=lambda *_: self.source.write_bytes(b"new source"))
         self.assertEqual(path.read_bytes(), before)
 
+    def test_failed_record_commit_restores_replaced_and_retired_glyphs(self):
+        other = CharacterRegion(60, 60, 40, 50, "法", "已确认")
+        self.record["regions"].append(asdict(other))
+        paths = sync_exports(self.image, self.record, self.out, {})
+        old_record = load_record(self.out, self.source)
+        before = {p.name: (p.read_bytes(), fingerprint(p)) for p in paths}
+        self.record["regions"][1]["label"] = "佛"
+        with patch("app.character_project.save_record", side_effect=PermissionError("校对记录无法提交")):
+            with self.assertRaises(PermissionError):
+                sync_exports(self.image, self.record, self.out, {"use_output_dpi": True, "dpi": 450})
+        self.assertEqual(load_record(self.out, self.source), old_record)
+        self.assertEqual(self.record["exports"], old_record["exports"])
+        self.assertEqual({p.name: (p.read_bytes(), fingerprint(p)) for p in paths[0].parent.iterdir()}, before)
+
+    def test_target_created_during_staging_is_not_overwritten(self):
+        path = self.out / self.source.stem / "住-字帖001-001.png"
+        with self.assertRaises(FileExistsError):
+            sync_exports(self.image, self.record, self.out, {}, progress=lambda *_: path.write_bytes(b"external"))
+        self.assertEqual(path.read_bytes(), b"external")
+        self.assertIsNone(load_record(self.out, self.source))
+
+    def test_second_file_publish_failure_restores_first_file(self):
+        other = CharacterRegion(60, 60, 40, 50, "法", "已确认")
+        self.record["regions"].append(asdict(other))
+        paths = sync_exports(self.image, self.record, self.out, {})
+        before = {p.name: (p.read_bytes(), fingerprint(p)) for p in paths}
+        old_record = load_record(self.out, self.source)
+        original_replace = Path.replace
+
+        def fail_second(path, target):
+            if target == paths[1] and path.parent.name.startswith(".imagelab-export-"):
+                raise PermissionError("模拟第二张图片无法提交")
+            return original_replace(path, target)
+
+        with patch.object(Path, "replace", fail_second):
+            with self.assertRaises(PermissionError):
+                sync_exports(self.image, self.record, self.out, {"use_output_dpi": True, "dpi": 450})
+        self.assertEqual(load_record(self.out, self.source), old_record)
+        self.assertEqual({p.name: (p.read_bytes(), fingerprint(p)) for p in paths[0].parent.iterdir()}, before)
+
+    def test_rollback_failure_keeps_backup_and_reports_recovery_location(self):
+        path = sync_exports(self.image, self.record, self.out, {})[0]
+        before = path.read_bytes()
+        original_replace = Path.replace
+
+        def fail_restore(source, target):
+            if source.parent.name.startswith(".imagelab-backup-"):
+                raise PermissionError("模拟恢复失败")
+            return original_replace(source, target)
+
+        with patch.object(Path, "replace", fail_restore), patch(
+                "app.character_project.save_record", side_effect=PermissionError("模拟记录写入失败")):
+            with self.assertRaisesRegex(OSError, "旧文件备份位于"):
+                sync_exports(self.image, self.record, self.out, {"use_output_dpi": True, "dpi": 450})
+        backups = list(path.parent.glob(".imagelab-backup-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual((backups[0] / path.name).read_bytes(), before)
+
+    def test_external_record_update_during_staging_is_preserved(self):
+        path = sync_exports(self.image, self.record, self.out, {})[0]
+        before = path.read_bytes()
+        external = deepcopy(self.record)
+        external["regions"][0]["label"] = "經"
+        with self.assertRaisesRegex(FileExistsError, "校对记录"):
+            sync_exports(self.image, self.record, self.out, {"use_output_dpi": True, "dpi": 450},
+                         progress=lambda *_: save_record(self.out, external))
+        self.assertEqual(load_record(self.out, self.source), external)
+        self.assertEqual(path.read_bytes(), before)
+
     def test_filtered_exports_keep_original_sequence(self):
         other = CharacterRegion(60, 60, 40, 50, "法", "已确认")
         self.record["regions"][0]["status"] = "待校对"
@@ -249,7 +319,7 @@ class CharacterProjectTests(unittest.TestCase):
             image.paste((55, 66, 77), (70, 70, 210, 220))
             source = self.root / "opaque.png"
             image.save(source, dpi=(300, 300))
-        with patch("app.character_project.recognize_regions"):
+        with patch("app.character_project.recognize_with_model"):
             image, record = analyze_page(source, "horizontal_lr")
         try:
             with Image.open(source) as original:
@@ -257,6 +327,32 @@ class CharacterProjectTests(unittest.TestCase):
             self.assertGreater(len(record["regions"]), 0)
         finally:
             image.close()
+
+    def test_shared_segmentation_merges_split_character_and_preserves_order(self):
+        regions = [
+            CharacterRegion(0, 0, 100, 100),
+            CharacterRegion(0, 120, 100, 100),
+            CharacterRegion(0, 240, 100, 100),
+            CharacterRegion(110, 0, 100, 100),
+            CharacterRegion(110, 120, 100, 100),
+            CharacterRegion(110, 240, 100, 42),
+            CharacterRegion(115, 287, 90, 48),
+            CharacterRegion(220, 0, 100, 100),
+            CharacterRegion(220, 120, 100, 100),
+            CharacterRegion(220, 240, 100, 100),
+        ]
+        implementation = SimpleNamespace(segment_characters=lambda *_args, **_kwargs: regions)
+        with Image.new("RGBA", (320, 360), (0, 0, 0, 0)) as image:
+            result = segment_page_regions(image, "vertical_rl", implementation)
+
+        self.assertEqual(len(result), 9)
+        self.assertEqual([(region.x, region.y) for region in result], [
+            (0, 0), (0, 120), (0, 240),
+            (110, 0), (110, 120), (110, 240),
+            (220, 0), (220, 120), (220, 240),
+        ])
+        self.assertTrue(result[5].needs_review)
+        self.assertEqual((result[5].width, result[5].height), (100, 95))
 
 
 class CharacterWorkspaceTests(unittest.TestCase):

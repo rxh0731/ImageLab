@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OCR识别工作区示意图</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #171d24;
+      --panel: #202832;
+      --well: #0f151b;
+      --line: #3b4856;
+      --line-soft: #303b47;
+      --text: #eef3f8;
+      --muted: #9fadb9;
+      --blue: #6cb7ff;
+      --green: #63c49c;
+      --amber: #efb05f;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; width: 100%; height: 100%; background: #10151a; }
+    body { display: grid; place-items: center; padding: 18px; font: 13px/1.4 "Microsoft YaHei UI", "Microsoft YaHei", sans-serif; color: var(--text); }
+    button, select, input { font: inherit; color: inherit; }
+    button, select, input[type="text"], input[type="number"] { border: 1px solid var(--line); border-radius: 5px; background: #2a3541; }
+    button { padding: 6px 10px; cursor: default; }
+    button.primary { background: #26587e; border-color: #5f9bd0; }
+    button.accent { background: #276b5c; border-color: #5cb697; }
+    button.ghost { background: #222c36; }
+    input[type="checkbox"] { accent-color: #6caeff; }
+    .shell { width: min(1540px, 100%); height: min(930px, 100%); min-height: 740px; display: grid; grid-template-rows: 42px 54px minmax(0, 1fr) 42px; gap: 8px; padding: 10px; border: 1px solid #465260; border-radius: 8px; background: var(--bg); box-shadow: 0 22px 60px #0008; overflow: hidden; }
+    .topbar { display: flex; align-items: center; justify-content: space-between; padding: 0 8px 0 12px; border-bottom: 1px solid var(--line-soft); color: #c6d2de; }
+    .brand { font-weight: 650; letter-spacing: .3px; }
+    .brand span { color: #7f9bb5; font-weight: 500; }
+    .window-tools { color: #9cabb9; letter-spacing: 10px; }
+    .heading { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; padding: 0 2px; }
+    .heading h1 { margin: 0; font-size: 18px; letter-spacing: .2px; }
+    .heading .meta { color: var(--muted); }
+    .heading .right { justify-self: end; display: flex; gap: 8px; align-items: center; }
+    .caption { color: var(--muted); font-size: 11px; }
+    .workspace { min-height: 0; display: grid; grid-template-columns: 262px minmax(0, 1fr) 360px; gap: 8px; }
+    .pane { min-width: 0; min-height: 0; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); padding: 10px; overflow: hidden; }
+    .left-pane, .right-pane { display: flex; flex-direction: column; }
+    .pane-title { display: flex; justify-content: space-between; align-items: center; margin-bottom: 9px; }
+    .pane-title h2 { margin: 0; font-size: 15px; }
+    .setting { display: grid; gap: 4px; margin-bottom: 10px; }
+    .setting label { color: var(--muted); font-size: 11px; }
+    .setting select { width: 100%; min-height: 31px; padding: 5px 7px; }
+    .setting-row { display: grid; grid-template-columns: 1fr 72px 16px; gap: 6px; align-items: center; }
+    .setting-row input[type="number"] { width: 72px; padding: 6px; text-align: right; }
+    .switch-row { display: flex; justify-content: space-between; align-items: center; padding: 7px 0; border-top: 1px solid var(--line-soft); border-bottom: 1px solid var(--line-soft); }
+    .switch-row label { color: #cad4de; }
+    .action-stack { display: grid; gap: 6px; margin: 11px 0 10px; }
+    .action-stack button { width: 100%; }
+    .progress-note { display: flex; gap: 7px; align-items: center; padding: 7px 8px; border: 1px solid #345775; background: #1d3041; border-radius: 5px; color: #cce5fb; font-size: 11px; }
+    .spinner { width: 14px; height: 14px; border: 2px solid #54718b; border-top-color: var(--blue); border-radius: 50%; }
+    .list-title { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--line-soft); }
+    .page-list { min-height: 0; overflow: auto; display: grid; gap: 5px; margin-top: 6px; padding-right: 2px; }
+    .page { display: grid; grid-template-columns: 42px 1fr auto; align-items: center; gap: 7px; min-height: 45px; padding: 5px; border: 1px solid var(--line); border-radius: 5px; background: #26313c; }
+    .page.current { border-color: #6eaee0; background: #2a4359; }
+    .page-thumb { width: 42px; height: 32px; display: grid; place-items: center; overflow: hidden; border-radius: 3px; background: #efe9dc; color: #1b2228; font-family: "STKaiti", "KaiTi", serif; font-size: 18px; }
+    .page-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .page-state { color: #8fc9ad; font-size: 10px; }
+    .middle-pane { display: flex; flex-direction: column; padding: 9px; }
+    .preview-head { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 8px; min-height: 30px; }
+    .preview-head .left { color: var(--muted); font-size: 11px; }
+    .preview-head strong { font-size: 14px; }
+    .preview-head .right { justify-self: end; }
+    .preview-tools { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 34px; margin-top: 4px; }
+    .preview-tools .hint { color: var(--muted); font-size: 11px; }
+    .preview-tools .actions { display: flex; gap: 5px; }
+    .viewport { min-height: 0; flex: 1; display: grid; place-items: center; padding: 18px; overflow: hidden; border: 1px solid #34404d; border-radius: 5px; background: var(--well); }
+    .paper { position: relative; width: min(86%, 780px); aspect-ratio: 1.48 / 1; padding: 7%; background: #f1ebdf; box-shadow: 0 10px 32px #0008; overflow: hidden; }
+    .paper::after { content: ""; position: absolute; inset: 0; pointer-events: none; background: repeating-linear-gradient(0deg, transparent 0 28px, #b8aa9160 29px, transparent 30px), repeating-linear-gradient(90deg, transparent 0 28px, #b8aa9160 29px, transparent 30px); mix-blend-mode: multiply; opacity: .24; }
+    .glyph-grid { position: relative; z-index: 1; width: 100%; height: 100%; display: grid; grid-template-columns: repeat(4, 1fr); grid-template-rows: repeat(3, 1fr); gap: 5.5%; }
+    .glyph { position: relative; display: grid; place-items: center; color: #1b1a18; font: 600 clamp(44px, 5.2vw, 84px)/1 "STKaiti", "KaiTi", serif; }
+    .glyph::before { content: ""; position: absolute; inset: 4% 7%; border: 2px solid #63c39d; background: #63c39d0c; }
+    .glyph.warn::before { border-color: var(--amber); background: #efb05f12; }
+    .glyph.sel::before { border-color: #78baff; box-shadow: 0 0 0 2px #78baff55; background: #78baff14; }
+    .glyph-label { position: absolute; left: 7%; top: -1px; padding: 1px 4px; border-radius: 3px; color: #f8fbff; background: #2b75ae; font: 11px/1.2 "Microsoft YaHei UI", sans-serif; }
+    .glyph.warn .glyph-label { background: #a66c26; }
+    .zoombar { display: flex; justify-content: center; align-items: center; gap: 7px; padding-top: 8px; }
+    .zoombar .muted { color: var(--muted); font-size: 11px; }
+    .nav { display: flex; justify-content: center; align-items: center; gap: 7px; padding-top: 8px; }
+    .nav span { min-width: 78px; text-align: center; color: #d7e1ea; }
+    .nav label { display: flex; align-items: center; gap: 4px; color: var(--muted); }
+    .nav input { width: 48px; padding: 6px; text-align: center; }
+    .right-pane { padding-bottom: 8px; }
+    .result-toolbar { display: grid; grid-template-columns: 1fr auto; gap: 6px; align-items: center; margin-bottom: 7px; }
+    .result-toolbar select { padding: 5px 7px; }
+    .count { color: var(--muted); font-size: 11px; }
+    .result-head { display: grid; grid-template-columns: 42px 43px 1fr 52px 72px; gap: 5px; padding: 6px 4px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 10px; }
+    .result-list { min-height: 0; flex: 1; overflow: auto; }
+    .result-row { display: grid; grid-template-columns: 42px 43px 1fr 52px 72px; gap: 5px; align-items: center; min-height: 49px; padding: 5px 4px; border-bottom: 1px solid var(--line-soft); }
+    .result-row.selected { background: #2b4053; box-shadow: inset 2px 0 0 var(--blue); }
+    .index { color: #d4e0eb; font-size: 11px; }
+    .thumb { width: 38px; height: 38px; display: grid; place-items: center; border-radius: 3px; background: #f5efe3; color: #1c1b19; font: 26px/1 "STKaiti", "KaiTi", serif; }
+    .answer { width: 100%; padding: 6px 5px; text-align: center; font-size: 19px; background: #1b232c; }
+    .confidence { color: #b4c4d1; font-size: 10px; text-align: center; }
+    .status { justify-self: end; padding: 3px 5px; border-radius: 3px; font-size: 10px; white-space: nowrap; }
+    .status.ok { color: #bcead4; background: #23533f; }
+    .status.variant { color: #c5dcff; background: #294e70; }
+    .status.warn { color: #ffd28f; background: #69451f; }
+    .status.pending { color: #d4dce4; background: #3a444e; }
+    .candidate { display: flex; justify-content: space-between; align-items: center; gap: 5px; margin-top: 8px; padding: 7px 8px; border: 1px solid #6c5636; border-radius: 5px; background: #342b21; color: #ffd89f; font-size: 11px; }
+    .candidate b { font: 21px/1 "STKaiti", "KaiTi", serif; color: #fff0cb; }
+    .candidate span { color: #d8c1a0; }
+    .result-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding-top: 8px; border-top: 1px solid var(--line-soft); }
+    .result-foot .hint { color: var(--muted); font-size: 10px; }
+    .footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 2px; border-top: 1px solid var(--line-soft); color: var(--muted); font-size: 11px; }
+    .footer-actions { display: flex; gap: 7px; }
+    @media (max-width: 1100px) { .workspace { grid-template-columns: 235px minmax(0, 1fr) 320px; } .result-head, .result-row { grid-template-columns: 36px 37px 1fr 45px 62px; } }
+  </style>
+</head>
+<body>
+  <section class="shell" aria-label="OCR识别工作区静态示意图">
+    <header class="topbar"><div class="brand">ImageLab <span>／ 文献图像工作台</span></div><div class="window-tools">— □ ×</div></header>
+    <div class="heading"><div class="meta">字库：金刚经-谢　·　读取 3-单字</div><h1>OCR识别</h1><div class="right"><span class="caption">当前页待保存</span><button class="ghost">返回首页</button></div></div>
+    <div class="workspace">
+      <aside class="pane left-pane">
+        <div class="pane-title"><h2>识别设置</h2><span class="caption">当前字库默认方案</span></div>
+        <div class="setting"><label>文字识别算法</label><select><option>OCR算法-古籍繁体增强</option><option>PP-OCRv6 Medium</option><option>PP-OCRv5 Server</option></select></div>
+        <div class="setting"><label>识别模型</label><select><option>PP-OCRv6 Medium</option><option>PP-OCRv6 Small</option><option>PP-OCRv5 Server</option></select></div>
+        <div class="setting"><label>最低置信度</label><div class="setting-row"><input type="range" min="50" max="99" value="82"><input type="number" value="82"><span class="caption">%</span></div></div>
+        <div class="switch-row"><label><input type="checkbox" checked> 经文参考</label><span class="caption">金刚经.txt</span></div>
+        <div class="action-stack"><button class="primary">识别当前页</button><button class="ghost">批量识别</button><div class="progress-note"><span class="spinner"></span><span>识别中 · 12 / 649</span></div></div>
+        <div class="list-title"><strong>已保存单字</strong><span class="caption">649 张</span></div>
+        <div class="page-list">
+          <div class="page current"><div class="page-thumb">語者如</div><div class="page-name">字帖005.jpg<div class="page-state">当前页 · 待保存</div></div><span class="status warn">3 条待核</span></div>
+          <div class="page"><div class="page-thumb">般若</div><div class="page-name">字帖004.jpg<div class="page-state">已识别</div></div><span class="status ok">完成</span></div>
+          <div class="page"><div class="page-thumb">無相</div><div class="page-name">字帖003.jpg<div class="page-state">已识别</div></div><span class="status ok">完成</span></div>
+          <div class="page"><div class="page-thumb">金剛</div><div class="page-name">字帖002.jpg<div class="page-state">待识别</div></div><span class="status pending">待处理</span></div>
+          <div class="page"><div class="page-thumb">如來</div><div class="page-name">字帖001.jpg<div class="page-state">已审核</div></div><span class="status ok">完成</span></div>
+        </div>
+      </aside>
+      <main class="pane middle-pane">
+        <div class="preview-head"><span class="left">高清原图 · 只读预览</span><strong>字帖005.jpg</strong><div class="right"><button class="ghost" title="适合窗口">⛶</button></div></div>
+        <div class="preview-tools"><span class="hint">点击右侧结果可定位；不改变当前缩放比例</span><div class="actions"><button class="ghost">重置视图</button><button class="ghost">−</button><button class="ghost">＋</button></div></div>
+        <div class="viewport"><div class="paper"><div class="glyph-grid">
+          <div class="glyph"><span class="glyph-label">1.1 語</span>語</div><div class="glyph"><span class="glyph-label">1.2 者</span>者</div><div class="glyph warn"><span class="glyph-label">1.3 無</span>無</div><div class="glyph"><span class="glyph-label">1.4 如</span>如</div>
+          <div class="glyph"><span class="glyph-label">2.1 般</span>般</div><div class="glyph sel"><span class="glyph-label">2.2 無</span>無</div><div class="glyph warn"><span class="glyph-label">2.3 法</span>法</div><div class="glyph"><span class="glyph-label">2.4 者</span>者</div>
+          <div class="glyph"><span class="glyph-label">3.1 以</span>以</div><div class="glyph"><span class="glyph-label">3.2 要</span>要</div><div class="glyph"><span class="glyph-label">3.3 言</span>言</div><div class="glyph"><span class="glyph-label">3.4 之</span>之</div>
+        </div></div></div>
+        <div class="zoombar"><span class="muted">滚轮平移　·　空格＋拖动　·　Alt＋滚轮缩放</span></div>
+        <nav class="nav"><button>上一张</button><span>5 / 649</span><button>下一张</button><label>跳至 <input type="number" value="5"></label></nav>
+      </main>
+      <aside class="pane right-pane">
+        <div class="pane-title"><h2>识别结果</h2><span class="count">本页 12 字</span></div>
+        <div class="result-toolbar"><select><option>全部状态（12）</option><option>仅显示高置信度</option><option>仅显示待核对</option></select><button class="ghost">筛选</button></div>
+        <div class="result-head"><span>编号</span><span>字形</span><span>识别文字</span><span>置信度</span><span>校对状态</span></div>
+        <div class="result-list">
+          <div class="result-row"><span class="index">1.1</span><span class="thumb">語</span><input class="answer" value="語"><span class="confidence">98.6%</span><span class="status ok">一致</span></div>
+          <div class="result-row"><span class="index">1.2</span><span class="thumb">者</span><input class="answer" value="者"><span class="confidence">97.9%</span><span class="status ok">一致</span></div>
+          <div class="result-row selected"><span class="index">1.3</span><span class="thumb">無</span><input class="answer" value="元"><span class="confidence">71.4%</span><span class="status warn">疑似误识</span></div>
+          <div class="result-row"><span class="index">1.4</span><span class="thumb">如</span><input class="answer" value="如"><span class="confidence">96.8%</span><span class="status ok">一致</span></div>
+          <div class="result-row"><span class="index">2.1</span><span class="thumb">般</span><input class="answer" value="般"><span class="confidence">95.2%</span><span class="status ok">一致</span></div>
+          <div class="result-row selected"><span class="index">2.2</span><span class="thumb">無</span><input class="answer" value="元"><span class="confidence">68.9%</span><span class="status warn">疑似误识</span></div>
+          <div class="result-row"><span class="index">2.3</span><span class="thumb">法</span><input class="answer" value="法"><span class="confidence">93.1%</span><span class="status variant">异体字</span></div>
+          <div class="result-row"><span class="index">2.4</span><span class="thumb">者</span><input class="answer" value="者"><span class="confidence">97.0%</span><span class="status ok">一致</span></div>
+          <div class="result-row"><span class="index">3.1</span><span class="thumb">以</span><input class="answer" value="以"><span class="confidence">98.4%</span><span class="status ok">一致</span></div>
+        </div>
+        <div class="candidate"><b>無</b><span>参考经文：此法无實无虛</span><button class="ghost">双击填入</button></div>
+        <div class="result-foot"><span class="hint">Tab 跳转输入框　·　点击行定位预览</span><button class="accent">保存识别结果</button></div>
+      </aside>
+    </div>
+    <footer class="footer"><span>识别结果待保存　·　经文参考已启用　·　橙色表示低置信或疑似误识</span><div class="footer-actions"><button class="ghost">取消任务</button><button class="primary">保存并通过审核</button></div></footer>
+  </section>
+</body>
+</html>

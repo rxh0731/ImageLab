@@ -40,5 +40,7 @@ def number_character_regions(regions, reading_order, *, box=attrgetter("x", "y",
 
 def ordered_character_records(record):
     """按页面阅读顺序排列已有记录，保留每个字框的原始字段。"""
+    if record.get("order_manual"):
+        return list(record["regions"])
     return [region for region, _ in number_character_regions(
         record["regions"], record["reading_order"], box=itemgetter("x", "y", "width", "height"))]

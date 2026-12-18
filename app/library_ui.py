@@ -8,17 +8,17 @@ from threading import Lock
 import warnings
 
 from PIL import Image
-from PySide6.QtCore import QFile, Qt, Signal, QPoint, QRect, QSignalBlocker, QSize, QTimer
+from PySide6.QtCore import QFile, Qt, Signal, Slot, QPoint, QRect, QSignalBlocker, QSize, QTimer
 from PySide6.QtGui import QImage, QPainter, QColor, QPen
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDialog, QFormLayout, QFrame,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QProgressBar,
     QPushButton, QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget, QGridLayout)
 
-from .character_project import CharacterCancelled
+from .character_project import CharacterCancelled, load_record
 from .character_workspace import CharacterTask
 from .library_project import (ALGORITHMS, FORMATS, LEGACY_ALGORITHM_ALIASES, LibraryProject,
-                              algorithm_info, algorithm_parameters, scan_images, validate_name, validate_spec, write_json)
+                              algorithm_info, algorithm_parameters, latest_algorithm, scan_images, validate_name, validate_spec, write_json)
 from .library_render import TRANSFORM, export_library, render_glyph
 from .layout_widgets import TaskProgressLine
 from .widgets import NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox
@@ -71,6 +71,10 @@ class CreateLibraryDialog(QDialog):
         self.format.addItems([fmt.upper() for fmt in FORMATS])
         self.format.setToolTip("PNG 支持透明。TIFF 与 PSD 可加白底图层。JPG 使用白底。")
         self.dpi = spin(1, 4800, 300)
+        self.reading_order = NoWheelComboBox()
+        self.reading_order.addItem("竖排：从右到左", "vertical_rl")
+        self.reading_order.addItem("横排：从左到右", "horizontal_lr")
+        self.reading_order.setToolTip("决定单字提取时的排列和保存编号顺序，重新提取时生效。")
         self.white = QCheckBox("添加白底图层")
         self.white.setEnabled(False)
         self.format.currentTextChanged.connect(lambda text: self.white.setEnabled(text in ("TIF", "PSD")))
@@ -94,6 +98,7 @@ class CreateLibraryDialog(QDialog):
             form.addRow(label, row)
             self.convert(index, False)
         self.dpi.valueChanged.connect(lambda: [self.convert(i, self.authority[i]) for i in range(2)])
+        form.addRow("阅读顺序", self.reading_order)
         form.addRow(self.white)
         root.addLayout(form)
         if project is None or embedded:
@@ -128,12 +133,25 @@ class CreateLibraryDialog(QDialog):
             if embedded:
                 for field in (self.name, self.dpi, *self.pixels, *self.mm):
                     field.setReadOnly(True)
-                for control in (self.format, self.white, *self.algorithms.values()):
+                for control in (self.format, self.white, self.reading_order, *self.algorithms.values()):
                     control.setEnabled(False)
             else:
-                self.use_current_params = QCheckBox("载入所选算法的最新参数")
-                self.use_current_params.setToolTip("使用算法调整中已保存的参数，用于下次处理。")
+                self.use_current_params = QCheckBox("升级到所选算法的最新版本")
+                self.use_current_params.setToolTip("采用算法调整中发布的同系列最新版本，下次处理时生效。")
+                self.review_threshold = NoWheelDoubleSpinBox()
+                self.review_threshold.setRange(0, 1)
+                self.review_threshold.setSingleStep(.05)
+                current_ocr = project.data["bindings"]["ocr"]
+                self.review_threshold.setValue(current_ocr["params"].get("ocr_threshold", .50))
+                self.review_threshold.setToolTip("达到该置信度的识别结果显示为高置信，人工审核仍独立确认。")
+                self.review_characters = QLineEdit(project.data["bindings"]["ocr"]["params"].get("review_characters", ""))
+                self.review_characters.setPlaceholderText("可选，粘贴本字库的常用汉字")
+                self.review_characters.setToolTip("字表之外的识别结果保留原文字并标记待校对。")
+                algorithm_form.addRow("高置信阈值", self.review_threshold)
+                algorithm_form.addRow("识别校对字表", self.review_characters)
                 algorithm_form.addRow(self.use_current_params)
+                self.algorithms["ocr"].currentIndexChanged.connect(self._update_ocr_threshold)
+                self.use_current_params.toggled.connect(self._update_ocr_threshold)
         self.error = QLabel()
         self.error.setWordWrap(True)
         root.addWidget(self.error)
@@ -143,6 +161,19 @@ class CreateLibraryDialog(QDialog):
             actions.addWidget(button("取消", self.reject))
             actions.addWidget(button("保存修改" if project else "创建并导入", self.validate, True))
             root.addLayout(actions)
+
+    def _update_ocr_threshold(self):
+        """更换模型或升级版本时显示相应的置信度阈值。"""
+        identity = self.algorithms["ocr"].currentData()
+        old = self.project.data["bindings"]["ocr"]
+        if self.use_current_params.isChecked():
+            params = algorithm_parameters("ocr", latest_algorithm("ocr", identity))
+        elif identity != old["algorithm"]:
+            params = algorithm_parameters("ocr", identity)
+        else:
+            params = old["params"]
+        self.review_threshold.setValue(params.get("ocr_threshold", .50))
+
     def load_settings(self, project):
         self.name.setText(project.name)
         spec = project.spec
@@ -151,6 +182,7 @@ class CreateLibraryDialog(QDialog):
         self.pixels[0].setValue(spec["width"])
         self.pixels[1].setValue(spec["height"])
         self.white.setChecked(spec.get("white", False))
+        self.reading_order.setCurrentIndex(self.reading_order.findData(project.reading_order))
         for stage, combo in self.algorithms.items():
             binding = project.data["bindings"][stage]
             identity = binding["algorithm"]
@@ -196,9 +228,18 @@ class CreateLibraryDialog(QDialog):
                 for stage, identity in self.selected_algorithms().items():
                     old = self.project.data["bindings"][stage]
                     params = old["params"]
-                    if self.use_current_params.isChecked() or identity != old["algorithm"]:
+                    upgrade = self.use_current_params.isChecked()
+                    if upgrade:
+                        identity = latest_algorithm(stage, identity)
+                    if upgrade or identity != old["algorithm"]:
                         params = algorithm_parameters(stage, identity)
-                    bindings[stage] = {"algorithm": identity, "template": old["template"], "params": params}
+                    if stage == "ocr":
+                        from .ocr import is_single_cjk
+                        characters = "".join(sorted({char for char in self.review_characters.text() if is_single_cjk(char)}))
+                        params = {**params, "review_characters": characters,
+                                  "ocr_threshold": self.review_threshold.value()}
+                    bindings[stage] = {"algorithm": identity, "template": old["template"], "params": params,
+                                       "refresh_version": upgrade}
                 self.project.update_settings(name, self.specification(), bindings)
         except (OSError, ValueError) as exc:
             self.error.setText(str(exc))
@@ -209,6 +250,7 @@ class CreateLibraryDialog(QDialog):
         fmt = self.format.currentText().lower()
         return {"format": fmt, "dpi": self.dpi.value(),
                 "width": self.pixels[0].value(), "height": self.pixels[1].value(),
+                "reading_order": self.reading_order.currentData(),
                 "white": fmt in ("tif", "psd") and self.white.isChecked()}
 
     def selected_algorithms(self):
@@ -340,6 +382,8 @@ class LibraryImportPage(QWidget):
 
     def open(self, project=None):
         self.project = project
+        self._position_restore = self.home.window._restore_card_position(
+            project, "字库添加" if project else "新建字库")
         title = "字库添加" if project else "新建字库"
         if self.form:
             self.left_layout.removeWidget(self.form)
@@ -354,9 +398,27 @@ class LibraryImportPage(QWidget):
         self.form.recursive.toggled.connect(self.invalidate)
         self.filter.setCurrentIndex(0)
         self.invalidate()
+        state = self._position_restore or {}
+        self.form.source.setText(state.get("directory", ""))
+        self.form.recursive.setChecked(bool(state.get("recursive", False)))
+        from .workspace_position import position_index
+        self.filter.setCurrentIndex(position_index(state.get("filter"), self.filter.count()))
+        if state.get("scanned") and Path(self.form.source.text()).is_dir():
+            self.start_scan()
         if self.page_title != title:
             self.page_title = title
             self.title_changed.emit(title)
+
+    def capture_position(self):
+        from .workspace_position import view_position
+        if self.form is None:
+            return {}
+        item = self.table.item(self.table.currentRow(), 0)
+        paths = item.data(Qt.ItemDataRole.UserRole) if item else None
+        return {"directory": self.form.source.text(), "recursive": self.form.recursive.isChecked(),
+                "filter": self.filter.currentIndex(), "scanned": self.scan is not None,
+                "source": str(paths[0]) if paths else "", "row": self.table.currentRow(),
+                "scroll": self.table.verticalScrollBar().value(), "view": view_position(self.views[0])}
 
     def invalidate(self):
         self.scan = None
@@ -383,7 +445,12 @@ class LibraryImportPage(QWidget):
                     self.table.setItem(row, col, item)
                 self.table.item(row, 0).setData(Qt.ItemDataRole.UserRole, (path, match))
             if rows:
-                self.table.selectRow(0)
+                from .workspace_position import position_index, restore_scroll
+                state = self._position_restore or {}
+                target = next((i for i, row in enumerate(rows) if str(row[0]) == state.get("source")),
+                              position_index(state.get("row"), len(rows)))
+                self.table.selectRow(target)
+                restore_scroll(self.table, state.get("scroll", 0))
         count = len(self.scan.available) if self.scan else 0
         self.scan_button.setEnabled(bool(self.form and self.form.source.text()) and not self.home.task)
         self.action.setEnabled(bool(count) and not self.home.task)
@@ -464,6 +531,12 @@ class LibraryImportPage(QWidget):
             elif path is not None:
                 view.empty_message = "无法预览图片"
         self.reset_previews()
+        state = getattr(self, "_position_restore", None)
+        if state:
+            from .workspace_position import restore_view
+            for view in self.views:
+                restore_view(view, state.get("view"))
+            self._position_restore = None
 
     def preview_finished(self):
         self.preview_worker = None
@@ -608,6 +681,7 @@ class LibraryImportPage(QWidget):
     def import_done(self, result):
         project, count = result
         self.scan = None
+        self.home.refresh()
         self.home.window.show_library_home()
         for row, item in enumerate(self.home.projects):
             if item.directory == project.directory:
@@ -627,6 +701,12 @@ class ProjectHome(QWidget):
         self.window = window
         self.libraries = libraries
         self.task = None
+        self._statistics_task = None
+        self._statistics_pending = {}
+        self._statistics_versions = {}
+        self._page_counts = {}
+        self._statistics_ready = set()
+        self._listed_root = None
         self.import_page = LibraryImportPage(self)
         root = QVBoxLayout(self)
         root.setSpacing(12)
@@ -684,7 +764,8 @@ class ProjectHome(QWidget):
         for index, title, description in (
                 (0, "字库添加", "向当前字库增加原图批次"),
                 (1, "原图初始化", "去背景、去杂与人工修正"),
-                (2, "单字提取", "分字、识别与校对"),
+                (2, "单字提取", "分字、调框并保存单字图片"),
+                ("ocr", "OCR识别", "识别已提取字形、经文核对与审核"),
                 (None, "重复字形检查", "检查复制后相同或仅有微小差异的字形"),
                 (3, "字形统一", "田字格与几何调整 · 可选"),
                 (4, "字库导出", "检查并生成成品字图")):
@@ -713,6 +794,7 @@ class ProjectHome(QWidget):
         self.table.setRowCount(0)
         errors = []
         libraries = self.libraries.resolve()
+        self._listed_root = libraries
         if libraries.is_dir():
             for path in sorted(libraries.iterdir(), key=lambda item: item.name.casefold()):
                 if path.name.startswith(".") or not (path / "项目数据" / "项目.json").is_file():
@@ -721,17 +803,18 @@ class ProjectHome(QWidget):
                     if path.resolve() != path:
                         continue
                     project = LibraryProject(path)
-                    pages = project.cleanup_inputs()
-                    extracted_pages, character_count = project.extraction_counts(pages)
                     values = (project.name, self._algorithm_name(project, "cleanup"),
                               self._algorithm_name(project, "characters"), self._algorithm_name(project, "ocr"),
-                              len(project.originals), len(pages), extracted_pages, character_count)
+                              len(project.originals), 0, 0, 0)
                     self.projects.append(project)
                     row = self.table.rowCount()
                     self.table.insertRow(row)
                     for col, value in enumerate(values):
                         self.table.setItem(row, col, QTableWidgetItem(str(value)))
                     self.table.setCellWidget(row, self.ACTION_COLUMN, self._row_actions(project))
+                    self._show_counts(row, project.directory)
+                    if project.directory not in self._statistics_ready:
+                        self._statistics_pending[project.directory] = project
                 except (ValueError, KeyError, OSError) as exc:
                     errors.append(f"{path.name} · {exc}")
         if self.projects:
@@ -739,6 +822,96 @@ class ProjectHome(QWidget):
                                       if current and current.directory == item.directory), 0))
         self.note.setText("\n".join(errors))
         self.update_selected()
+        self._start_statistics()
+
+    def resume(self):
+        if self._listed_root != self.libraries.resolve():
+            self.refresh()
+
+    def update_page_counts(self, project, changes, *, removed=()):
+        """提交成功后立即更新对应页，并使较早的后台统计失效。"""
+        key = project.directory
+        counts = self._page_counts.setdefault(key, {})
+        counts.update(changes)
+        for stem in removed:
+            counts.pop(stem, None)
+        self._statistics_versions[key] = self._statistics_versions.get(key, 0) + 1
+        if key not in self._statistics_ready:
+            self._statistics_pending[key] = project
+        for row, listed in enumerate(self.projects):
+            if listed.directory == key:
+                self.table.item(row, self.ORIGINAL_COLUMN).setText(str(len(project.originals)))
+                self._show_counts(row, key)
+                break
+        self.update_selected()
+        self._start_statistics()
+
+    def _show_counts(self, row, key):
+        counts = self._page_counts.get(key, {})
+        sizes = [count for count in counts.values() if count is not None]
+        for col, value in enumerate((len(counts), len(sizes), sum(sizes)), self.INITIALIZED_COLUMN):
+            item = self.table.item(row, col)
+            item.setText(str(value) if key in self._statistics_ready or value else "…")
+
+    def _start_statistics(self):
+        if self._statistics_task or not self._statistics_pending:
+            return
+        selected = self.selected()
+        key = selected.directory if selected and selected.directory in self._statistics_pending else next(iter(self._statistics_pending))
+        project = self._statistics_pending.pop(key)
+        version = self._statistics_versions.get(key, 0)
+
+        def read_counts(task):
+            counts = {}
+            for original in project.originals:
+                if task.isInterruptionRequested():
+                    return None
+                try:
+                    page = project.working_result(original)
+                    if not page.is_file():
+                        continue
+                except (OSError, ValueError):
+                    continue
+                try:
+                    record = load_record(project.characters, page)
+                except (OSError, ValueError):
+                    record = None
+                regions = record.get("regions") if record else None
+                counts[original.stem] = len(regions) if isinstance(regions, list) else None
+            return key, version, counts
+
+        task = self._statistics_task = CharacterTask(read_counts, self)
+        task.completed.connect(self._statistics_loaded)
+        task.finished.connect(self._finish_statistics)
+        task.start()
+
+    @Slot(object)
+    def _statistics_loaded(self, result):
+        if result is not None:
+            self._accept_statistics(*result)
+
+    def _accept_statistics(self, key, version, counts):
+        if counts is None or version != self._statistics_versions.get(key, 0):
+            return
+        for row, project in enumerate(self.projects):
+            if project.directory == key:
+                self._page_counts[key] = counts
+                self._statistics_ready.add(key)
+                self._show_counts(row, key)
+                self.update_selected()
+                break
+
+    def _finish_statistics(self):
+        task, self._statistics_task = self._statistics_task, None
+        if task:
+            task.deleteLater()
+        self._start_statistics()
+
+    def shutdown_statistics(self):
+        self._statistics_pending.clear()
+        if self._statistics_task:
+            self._statistics_task.requestInterruption()
+            self._statistics_task.wait()
 
     @staticmethod
     def _algorithm_name(project, stage):
@@ -771,13 +944,14 @@ class ProjectHome(QWidget):
 
     def update_selected(self):
         project = self.selected()
-        available = (False, False, False, False, False)
+        available = (False, False, False, False, False, False)
         if project:
             row = self.table.currentRow()
             total = int(self.table.item(row, self.ORIGINAL_COLUMN).text())
-            ready = int(self.table.item(row, self.INITIALIZED_COLUMN).text())
-            extracted = int(self.table.item(row, self.EXTRACTED_COLUMN).text())
-            available = (True, bool(total), bool(ready), bool(extracted), bool(extracted))
+            counts = self._page_counts.get(project.directory, {})
+            ready = bool(counts)
+            extracted = any(count is not None for count in counts.values())
+            available = (True, bool(total), bool(ready), bool(extracted), bool(extracted), bool(extracted))
         for control, enabled in zip(self.stage_buttons, available):
             control.setEnabled(enabled and not self.task)
         self.duplicate_button.setEnabled(bool(project and extracted) and not self.task)
@@ -816,6 +990,10 @@ class ProjectHome(QWidget):
         if not directory.moveToTrash():
             self.note.setText("无法将字库移入回收站，请检查回收站和目录权限。")
             return
+        self._statistics_pending.pop(project_dir, None)
+        self._statistics_versions[project_dir] = self._statistics_versions.get(project_dir, 0) + 1
+        self._statistics_ready.discard(project_dir)
+        self._page_counts.pop(project_dir, None)
         self.refresh()
         self.note.setText(f"「{project.name}」已移入回收站。")
 
@@ -824,7 +1002,9 @@ class ProjectHome(QWidget):
             return
         project = self.projects[row] if row is not None else self.selected()
         if project:
-            if stage == 0:
+            if stage == "ocr":
+                self.window.open_library_stage(project, "ocr")
+            elif stage == 0:
                 self.add_images(project)
             else:
                 self.window.open_library_stage(project, stage - 1)
@@ -844,6 +1024,7 @@ class ProjectHome(QWidget):
             self.open_import()
 
     def open_import(self, project=None):
+        self.window._save_card_position()
         self.import_page.open(project)
         self.window.library_title.setVisible(project is not None)
         if project:

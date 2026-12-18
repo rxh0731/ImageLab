@@ -1,11 +1,14 @@
 """管理独立单字项目、增量导出和持久化校对记录。"""
 from __future__ import annotations
 
-from dataclasses import asdict, fields
+from dataclasses import asdict, fields, replace
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import shutil
+from stat import S_ISREG
 import tempfile
 import time
 import uuid
@@ -14,12 +17,12 @@ import numpy as np
 from PIL import Image
 
 from .exporting import export_image, normalize_format, read_dpi, read_text_image
-from .ocr_models import DEFAULT_MODEL, model_info, recognize_regions as recognize_with_model
+from .ocr_models import DEFAULT_MODEL, model_info, pipeline_info, recognize_regions as recognize_with_model
 from .segmentation import (CharacterRegion, crop_character, effective_character_image,
-                           recognize_regions, safe_label, segment_characters,
+                           safe_label, segment_characters,
                            trim_character_transparency, CHARACTER_CROP_VERSION,
                            SEGMENTATION_VERSION, is_long_page)
-from .timing import write_timing
+from .timing import write_timing, time_page_stage
 from .diagnostics import task_checkpoint
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp", ".psd"}
@@ -27,6 +30,7 @@ DEFAULT_SETTINGS = {"reading_order": "vertical_rl", "format": "png", "white_back
                     "margin_percent": 10, "use_output_dpi": False, "dpi": 300,
                     "allow_missing_dpi": False, "fallback_dpi": 300}
 SEGMENTATION_ADJUSTMENTS = ("projection_gap_scale", "fragment_gap_scale", "minimum_ink_scale")
+SEGMENTATION_POSTPROCESS_VERSION = 1
 
 
 class CharacterCancelled(Exception):
@@ -63,13 +67,19 @@ def save_record(root: Path, record: dict) -> None:
 
 
 def load_record(root: Path, source: Path) -> dict | None:
-    path = record_path(root, source)
-    if not path.exists():
+    canonical = str(source.resolve()).casefold()
+    key = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+    path = root / ".imagelab-review" / f"{key}.json"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return None
-    record = json.loads(path.read_text(encoding="utf-8"))
+    record = json.loads(text)
+    if not isinstance(record, dict):
+        raise ValueError("校对记录格式有误。")
     if record.get("version") != 1 or record.get("fingerprint") != fingerprint(source):
         return None
-    if str(source.resolve()).casefold() != str(record.get("source", "")).casefold():
+    if canonical != str(record.get("source", "")).casefold():
         return None
     return record
 
@@ -110,12 +120,130 @@ def segment_page_regions(image, reading_order, implementation=None, segmentation
     task_checkpoint("进入分字计算", 实现=getattr(segment, "__module__", ""), 阅读顺序=reading_order, 分字参数=options)
     regions = segment(mask, reading_order, **options)
     task_checkpoint("分字计算返回", 字框数=len(regions) if regions is not None else 0)
+    if regions:
+        regions, merged_regions = merge_fragmented_character_regions(regions, reading_order)
+        if merged_regions:
+            task_checkpoint("合并疑似同字碎框", 合并组数=len(merged_regions), 当前字框数=len(regions))
     return regions
+
+
+def merge_fragmented_character_regions(regions, reading_order):
+    """合并紧邻且整体尺寸符合单字的上下或左右笔画碎框。"""
+    if len(regions) < 2:
+        return list(regions), []
+
+    vertical = reading_order == "vertical_rl"
+    along_start = "y" if vertical else "x"
+    along_size = "height" if vertical else "width"
+    cross_start = "x" if vertical else "y"
+    cross_size = "width" if vertical else "height"
+    pitch = float(np.median([max(region.width, region.height) for region in regions]))
+    if pitch <= 0:
+        return list(regions), []
+
+    ordered = sorted(enumerate(regions), key=lambda item: (getattr(item[1], along_start),
+                                                            getattr(item[1], cross_start)))
+
+    def bounds(group):
+        along_lo = min(getattr(region, along_start) for _, region in group)
+        along_hi = max(getattr(region, along_start) + getattr(region, along_size) for _, region in group)
+        cross_lo = min(getattr(region, cross_start) for _, region in group)
+        cross_hi = max(getattr(region, cross_start) + getattr(region, cross_size) for _, region in group)
+        return along_lo, along_hi, cross_lo, cross_hi
+
+    def may_join(group, candidate_index, candidate):
+        members = [region for _, region in group]
+        if max([getattr(region, along_size) for region in members] +
+               [getattr(candidate, along_size)]) > pitch * .66:
+            return False
+        previous = members[-1]
+        previous_end = getattr(previous, along_start) + getattr(previous, along_size)
+        gap = max(0, getattr(candidate, along_start) - previous_end)
+        if gap > pitch * .20:
+            return False
+
+        current = group + [(None, candidate)]
+        along_lo, along_hi, cross_lo, cross_hi = bounds(current)
+        cross_span = cross_hi - cross_lo
+        along_span = along_hi - along_lo
+        if not pitch * .48 <= along_span <= pitch * 1.20:
+            return False
+        if not pitch * .64 <= cross_span <= pitch * 1.16:
+            return False
+
+        center = (cross_lo + cross_hi) / 2
+        for region in members + [candidate]:
+            region_center = getattr(region, cross_start) + getattr(region, cross_size) / 2
+            if abs(region_center - center) > pitch * .18:
+                return False
+            if cross_span and min(cross_hi, getattr(region, cross_start) + getattr(region, cross_size)) - max(
+                    cross_lo, getattr(region, cross_start)) < min(cross_span, getattr(region, cross_size)) * .58:
+                return False
+        member_indexes = {index for index, _ in group} | {candidate_index}
+        union_along = (along_lo, along_hi)
+        union_cross = (cross_lo, cross_hi)
+        for other_index, other in enumerate(regions):
+            if other_index in member_indexes:
+                continue
+            other_along = (getattr(other, along_start),
+                           getattr(other, along_start) + getattr(other, along_size))
+            other_cross = (getattr(other, cross_start),
+                           getattr(other, cross_start) + getattr(other, cross_size))
+            along_overlap = min(union_along[1], other_along[1]) - max(union_along[0], other_along[0])
+            cross_overlap = min(union_cross[1], other_cross[1]) - max(union_cross[0], other_cross[0])
+            other_center = sum(other_cross) / 2
+            if (along_overlap > pitch * .12 and cross_overlap > pitch * .12
+                    and abs(other_center - center) > pitch * .28):
+                return False
+        return True
+
+    groups = []
+    consumed = set()
+    for position, (index, region) in enumerate(ordered):
+        if index in consumed:
+            continue
+        group = [(index, region)]
+        cursor = position + 1
+        while cursor < len(ordered):
+            candidate_index, candidate = ordered[cursor]
+            if candidate_index in consumed:
+                cursor += 1
+                continue
+            if may_join(group, candidate_index, candidate):
+                group.append((candidate_index, candidate))
+                consumed.add(candidate_index)
+                cursor += 1
+                continue
+            candidate_start = getattr(candidate, along_start)
+            group_end = max(getattr(item, along_start) + getattr(item, along_size) for _, item in group)
+            if candidate_start - group_end > pitch * .20:
+                break
+            cursor += 1
+        groups.append(group)
+
+    indexed_result = []
+    merged = []
+    for group in groups:
+        if len(group) == 1:
+            indexed_result.append((group[0][0], group[0][1]))
+            continue
+        source_regions = [region for _, region in group]
+        left = min(region.x for region in source_regions)
+        top = min(region.y for region in source_regions)
+        right = max(region.x + region.width for region in source_regions)
+        bottom = max(region.y + region.height for region in source_regions)
+        combined = CharacterRegion(left, top, right - left, bottom - top,
+                                   "未识别", "待校对", needs_review=True)
+        indexed_result.append((min(index for index, _ in group), combined))
+        merged.append(combined)
+    result = [region for _, region in sorted(indexed_result, key=lambda item: item[0])]
+    return result, merged
 
 
 def analyze_page(source: Path, reading_order: str, progress=None, cancelled=lambda: False,
                  implementation=None, ocr_threshold=.50, *, segmentation_params=None,
-                 ocr_model_id=DEFAULT_MODEL, keep_low_candidates=False) -> tuple[Image.Image, dict]:
+                 ocr_model_id=DEFAULT_MODEL, keep_low_candidates=False,
+                 review_characters="", recognize=True) -> tuple[Image.Image, dict]:
     started = time.perf_counter()
 
     def report(value, message):
@@ -129,29 +257,43 @@ def analyze_page(source: Path, reading_order: str, progress=None, cancelled=lamb
         initial_fingerprint = fingerprint(source)
         report(2, "读取输入图片，不重新去背景")
         task_checkpoint("读取单字提取输入", 图片=source)
+        load_started = time.perf_counter()
         image = read_text_image(source)
         dpi, missing = source_resolution(source)
+        write_timing("单字输入读取", source, time.perf_counter() - load_started)
         report(12, "分析单字区域")
-        recognize = implementation.recognize_regions if implementation else recognize_regions
         crop_region = implementation.crop_character if implementation else crop_character
         effective_image = implementation.effective_character_image if implementation else effective_character_image
+        segmentation_started = time.perf_counter()
         regions = segment_page_regions(image, reading_order, implementation, segmentation_params)
-        task_checkpoint("开始文字识别", 模型=ocr_model_id, 字框数=len(regions))
+        segmentation_seconds = time.perf_counter() - segmentation_started
+        write_timing("单字分割", source, segmentation_seconds, 字数=len(regions))
         ocr_started = time.perf_counter()
-        if keep_low_candidates:
+        if recognize:
+            task_checkpoint("开始文字识别", 模型=ocr_model_id, 字框数=len(regions))
+        if recognize and keep_low_candidates:
             recognize_for_review(image, regions, ocr_threshold,
-                                 lambda v, m: report(20 + int(v * .65), m), ocr_model_id, recognize)
-        else:
+                                 lambda v, m: report(20 + int(v * .65), m), ocr_model_id)
+        elif recognize:
             recognize_with_model(image, regions, ocr_threshold, lambda v, m: report(20 + int(v * .65), m),
-                                 model_id=ocr_model_id, default_recognize=recognize)
-        model_name = model_info(ocr_model_id).name
-        task_checkpoint("文字识别返回", 模型=model_name)
-        write_timing("文字识别", source, time.perf_counter() - ocr_started, algorithm=model_name)
+                                 model_id=ocr_model_id)
+        else:
+            for region in regions:
+                region.ocr_pending = True
+        model_name = model_info(ocr_model_id).name if recognize else None
+        ocr_seconds = time.perf_counter() - ocr_started if recognize else 0.0
+        if recognize:
+            flag_outside_character_table(regions, review_characters)
+            task_checkpoint("文字识别返回", 模型=model_name)
+            write_timing("文字识别", source, ocr_seconds, algorithm=model_name)
+        check_started = time.perf_counter()
         for region in regions:
+            report(86, "检查单字有效笔画")
             with crop_region(image, region, 0) as crop:
                 effective, uncertain = effective_image(crop)
                 effective.close()
                 region.needs_review |= uncertain
+        write_timing("识别后字形检查", source, time.perf_counter() - check_started, 字数=len(regions))
         report(90, "生成单字校对记录")
         if fingerprint(source) != initial_fingerprint:
             raise ValueError("识别期间输入图片已改变，请重新分析。")
@@ -159,9 +301,14 @@ def analyze_page(source: Path, reading_order: str, progress=None, cancelled=lamb
                   "size": list(image.size), "dpi": list(dpi), "dpi_missing": missing,
                   "reading_order": reading_order, "segmentation_version":
                       implementation.SEGMENTATION_VERSION if implementation else SEGMENTATION_VERSION,
-                  "ocr_model": model_name, "ocr_model_id": ocr_model_id,
+                  "stage_seconds": {"characters": round(segmentation_seconds, 3), "ocr": round(ocr_seconds, 3)},
                   "regions": [asdict(r) for r in regions],
                   "exports": {}, "analysis_seconds": round(time.perf_counter() - started, 3)}
+        if recognize:
+            record.update(ocr_model=model_name, ocr_model_id=ocr_model_id,
+                          ocr_pipeline=pipeline_info(ocr_model_id), ocr_completed=True)
+        else:
+            record.update(glyph_naming="sequence", ocr_completed=False)
         return image, record
     except BaseException:
         if image is not None:
@@ -169,18 +316,131 @@ def analyze_page(source: Path, reading_order: str, progress=None, cancelled=lamb
         raise
 
 
-def recognize_for_review(image, regions, threshold, report, model_id=DEFAULT_MODEL,
-                         recognize=recognize_regions):
-    """保留低置信候选供人工核对，同时维持原有的确认状态语义。"""
-    for region in regions:
+def recognize_for_review(image, regions, threshold, report, model_id=DEFAULT_MODEL):
+    """保留人工校对；识别先在副本完成，成功后提交待处理字框。"""
+    targets = [region for region in regions if not region.manually_reviewed or region.ocr_pending]
+    working = [replace(region) for region in targets]
+    for region in working:
         region.label, region.status = "未识别", "待校对"
         region.recognition_score = 0.0
         region.manually_reviewed = False
-    recognize_with_model(image, regions, 0.0, report, model_id=model_id, default_recognize=recognize)
-    for region in regions:
+    recognize_with_model(image, working, 0.0, report, model_id=model_id)
+    for original, region in zip(targets, working):
         if region.label == "未识别" or region.recognition_score < threshold:
             region.status = "待校对"
         region.ocr_pending = False
+        for key in ("label", "status", "recognition_score", "manually_reviewed", "ocr_pending"):
+            setattr(original, key, getattr(region, key))
+
+
+def has_saved_characters(record):
+    """区分已保存字形与仅存在字框的页面，兼容旧版提取记录。"""
+    return bool(record and record.get("analyzed", True) and record.get("regions")
+                and all(region["uid"] in record.get("exports", {}) for region in record["regions"]))
+
+
+def saved_character_paths(root, record, regions=None):
+    """核验已保存单字的来源、边界及文件版本，防止识别过期字形。"""
+    source = Path(record["source"])
+    if fingerprint(source) != record["fingerprint"]:
+        raise ValueError("初始化图已改变，请先重新提取并保存单字。")
+    config = _export_config(record, record.get("export_settings", {}))
+    folder = root / source.stem
+    paths = []
+    for region in regions if regions is not None else regions_from_record(record):
+        entry = record.get("exports", {}).get(region.uid, {})
+        name = entry.get("name", "")
+        if not name or name in (".", "..") or any(char in name for char in "/\\:"):
+            raise ValueError("当前页有尚未保存的单字，请先进入单字提取保存。")
+        path = folder / name
+        if not _owned(path, entry):
+            raise ValueError(f"单字图片缺失或已改变，请重新提取并保存：{name}")
+        if entry.get("recipe") != _recipe(record, region, config, name):
+            raise ValueError("字框或提取参数已改变，请先保存单字，再执行识别。")
+        paths.append(path)
+    return paths
+
+
+def pending_ocr_uids(record):
+    """找出待识别字框，以及没有当前字形识别来源的未识别字框。"""
+    exports = record.get("exports", {})
+    sources = record.get("ocr_sources", {})
+    targets = set()
+    for region in record["regions"]:
+        uid = region["uid"]
+        if region.get("ocr_pending"):
+            targets.add(uid)
+        elif region.get("label") in (None, "", "未识别"):
+            saved_fingerprint = exports.get(uid, {}).get("file_fingerprint")
+            if not saved_fingerprint or sources.get(uid) != saved_fingerprint:
+                targets.add(uid)
+    return targets
+
+
+def ocr_is_complete(record):
+    """校验待识别字框和未识别字框均有当前字形对应的识别结果。"""
+    return has_saved_characters(record) and not pending_ocr_uids(record)
+
+
+def recognize_saved_page(root, record, recognition, report, cancelled=lambda: False, *, pending_only=False):
+    """识别已落盘的单字，成功后返回整页副本，失败或取消保留原记录。"""
+    from copy import deepcopy
+    from .library_project import running_binding
+    if not has_saved_characters(record):
+        raise ValueError("请先在单字提取中提取并保存当前页字形。")
+    result = deepcopy(record)
+    result.setdefault("glyph_naming", "saved")
+    regions = regions_from_record(result)
+    targets = regions
+    if pending_only:
+        pending = pending_ocr_uids(result)
+        targets = [region for region in regions if region.uid in pending]
+    paths = saved_character_paths(root, result, targets)
+    executed = running_binding("ocr", recognition)
+    model_id = executed["params"].get("ocr_model_id", DEFAULT_MODEL)
+    threshold = executed["params"].get("ocr_threshold", .50)
+
+    def progress(value, message):
+        if cancelled():
+            raise CharacterCancelled()
+        if report:
+            report(value, message)
+
+    started = time.perf_counter()
+    for region in targets:
+        region.label, region.status = "未识别", "待校对"
+        region.recognition_score = 0.0
+        region.manually_reviewed = False
+    progress(0, f"识别已保存单字，共 {len(targets)} 字")
+    recognize_with_model(None, targets, 0.0, progress, model_id=model_id, glyph_paths=paths)
+    for region in targets:
+        region.ocr_pending = False
+        if region.label == "未识别" or region.recognition_score < threshold:
+            region.status = "待校对"
+    flag_outside_character_table(targets, executed["params"].get("review_characters", ""))
+    progress(100, "文字识别完成")
+    saved_character_paths(root, result, targets)
+    elapsed = time.perf_counter() - started
+    result.update(regions=[asdict(region) for region in regions], recognition_binding=executed,
+                  ocr_model=model_info(model_id).name, ocr_model_id=model_id,
+                  ocr_pipeline=pipeline_info(model_id))
+    result.setdefault("stage_seconds", {})["ocr"] = round(elapsed, 3)
+    result.setdefault("ocr_sources", {}).update({region.uid: fingerprint(path) for region, path in zip(targets, paths)})
+    result["ocr_completed"] = ocr_is_complete(result)
+    write_timing("文字识别", Path(result["source"]), elapsed, algorithm=model_info(model_id).name,
+                 版本=executed, 字数=len(targets), 输入="已保存单字")
+    return result
+
+
+def flag_outside_character_table(regions, characters):
+    """保留原识别文字，把不在校对字表中的候选标为待校对。"""
+    if not characters:
+        return
+    allowed = set(characters)
+    for region in regions:
+        if not region.manually_reviewed and region.label != "未识别" and region.label not in allowed:
+            region.status = "待校对"
+            region.needs_review = True
 
 
 def refresh_record_geometry(image: Image.Image, record: dict) -> dict:
@@ -243,7 +503,75 @@ def refresh_record_geometry(image: Image.Image, record: dict) -> dict:
 
 
 def _owned(path: Path, entry: dict) -> bool:
-    return path.is_file() and entry.get("file_fingerprint") == fingerprint(path)
+    try:
+        info = path.stat()
+    except OSError:
+        return False
+    return (S_ISREG(info.st_mode)
+            and entry.get("file_fingerprint") == {"size": info.st_size, "mtime_ns": info.st_mtime_ns})
+
+
+def _export_file_stamp(path):
+    try:
+        return fingerprint(path)
+    except FileNotFoundError:
+        return None
+
+
+def _publish_page_exports(folder, changes, root, updated_record, expected_record):
+    """一起提交单字文件与校对记录；写入失败时恢复已经改动的文件。"""
+    backup_dir = None
+    committed = []
+    keep_backups = False
+    try:
+        for path, staged, expected in changes:
+            if _export_file_stamp(path) != expected:
+                raise FileExistsError(f"单字文件在保存期间已改变：{path}")
+            backup = None
+            if expected is not None:
+                if backup_dir is None:
+                    backup_dir = Path(tempfile.mkdtemp(prefix=".imagelab-backup-", dir=folder))
+                backup = backup_dir / path.name
+                try:
+                    os.link(path, backup)
+                except OSError:
+                    shutil.copy2(path, backup)
+            if staged is None:
+                path.unlink()
+            elif expected is None:
+                if os.name == "nt":
+                    staged.rename(path)
+                else:
+                    os.link(staged, path)
+            else:
+                staged.replace(path)
+            committed.append((path, backup))
+        if _export_file_stamp(record_path(root, Path(updated_record["source"]))) != expected_record:
+            raise FileExistsError("校对记录在保存期间已改变，请重新载入后再保存。")
+        save_record(root, updated_record)
+    except Exception as exc:
+        failures = []
+        for path, backup in reversed(committed):
+            try:
+                if backup is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    backup.replace(path)
+            except OSError:
+                failures.append(path.name)
+        if failures:
+            keep_backups = True
+            location = f"，旧文件备份位于 {backup_dir}" if backup_dir is not None else ""
+            raise OSError(f"单字保存失败，以下文件无法恢复：{'、'.join(failures)}{location}") from exc
+        raise
+    finally:
+        if backup_dir is not None and not keep_backups:
+            try:
+                for backup in backup_dir.iterdir():
+                    backup.unlink()
+                backup_dir.rmdir()
+            except OSError:
+                pass
 
 
 def _resolutions(record: dict, config: dict):
@@ -289,6 +617,18 @@ def _export_config(record, settings):
     return config
 
 
+def character_filename(record, region, sequence, fmt):
+    """让提取序号独立于识别文字，同时兼容旧版已命名图片。"""
+    stem = Path(record["source"]).stem
+    if record.get("glyph_naming") == "sequence":
+        return f"{stem}-{sequence:03d}.{fmt}"
+    if record.get("glyph_naming") == "saved":
+        saved = record.get("exports", {}).get(region.uid, {}).get("name")
+        if saved:
+            return saved
+    return f"{safe_label(region.label)}-{stem}-{sequence:03d}.{fmt}"
+
+
 def needs_export_pixels(record: dict, root: Path, settings: dict, only_uids: set[str] | None = None) -> bool:
     """批量任务再次运行时，无需解码整页即可检查文件是否仍可复用。"""
     config = _export_config(record, settings)
@@ -297,7 +637,7 @@ def needs_export_pixels(record: dict, root: Path, settings: dict, only_uids: set
     for i, region in enumerate(regions_from_record(record), 1):
         if only_uids is not None and region.uid not in only_uids:
             continue
-        name = f"{safe_label(region.label)}-{source.stem}-{i:03d}.{normalize_format(config['format'])}"
+        name = character_filename(record, region, i, normalize_format(config['format']))
         previous = record.get("exports", {}).get(region.uid, {})
         if (previous.get("recipe") != _recipe(record, region, config, name)
                 or not _owned(root / source.stem / previous.get("name", "__missing__"), previous)):
@@ -305,6 +645,7 @@ def needs_export_pixels(record: dict, root: Path, settings: dict, only_uids: set
     return False
 
 
+@time_page_stage("单字文件导出")
 def sync_exports(image: Image.Image | None, record: dict, root: Path, settings: dict,
                  include_pending: bool = True, progress=None, cancelled=lambda: False,
                  overwrite: bool = False, only_uids: set[str] | None = None) -> list[Path]:
@@ -316,6 +657,7 @@ def sync_exports(image: Image.Image | None, record: dict, root: Path, settings: 
     """
     config = _export_config(record, settings)
     source = Path(record["source"])
+    expected_record = _export_file_stamp(record_path(root, source))
     if record["fingerprint"] != fingerprint(source):
         raise ValueError("输入图片已改变，请重新分字后再导出，避免使用过期字框。")
     source_dpi, output_dpi = _resolutions(record, config)
@@ -323,7 +665,11 @@ def sync_exports(image: Image.Image | None, record: dict, root: Path, settings: 
     folder = root / source.stem
     folder.mkdir(parents=True, exist_ok=True)
     old_exports = record.get("exports", {})
-    owned = {e["name"] for e in old_exports.values() if _owned(folder / e["name"], e)}
+    for entry in old_exports.values():
+        name = entry.get("name") if isinstance(entry, dict) else None
+        if not isinstance(name, str) or not name or name in (".", "..") or any(c in name for c in "/\\:"):
+            raise ValueError("旧单字文件名记录有误，尚未更改现有文件。")
+    owned = {e["name"]: e["file_fingerprint"] for e in old_exports.values() if _owned(folder / e["name"], e)}
     regions = regions_from_record(record)
     implementation = _crop_algorithm(record)
     crop_region = implementation.crop_character if implementation else crop_character
@@ -333,12 +679,15 @@ def sync_exports(image: Image.Image | None, record: dict, root: Path, settings: 
     selected = [(i, r) for i, r in enumerate(regions, 1)
                 if (only_uids is None or r.uid in only_uids)
                 and (include_pending or r.status == "已确认" or r.uid in old_exports)]
-    planned = [(i, r, f"{safe_label(r.label)}-{source.stem}-{i:03d}.{fmt}") for i, r in selected]
+    planned = [(i, r, character_filename(record, r, i, fmt)) for i, r in selected]
+    canonical_source = source.resolve()
+    expected_targets = {}
     for _, _, name in planned:
         path = folder / name
-        if path.resolve() == source.resolve():
+        if path.resolve() == canonical_source:
             raise ValueError("单字导出路径不能覆盖输入图片。")
-        if path.exists() and name not in owned and not overwrite:
+        expected = expected_targets[name] = _export_file_stamp(path)
+        if expected is not None and owned.get(name) != expected and not overwrite:
             raise FileExistsError(f"目标文件已存在或被外部修改，请确认覆盖：{path}")
     def check():
         if cancelled():
@@ -353,13 +702,14 @@ def sync_exports(image: Image.Image | None, record: dict, root: Path, settings: 
             old_path = folder / previous.get("name", "__missing__")
             unchanged = previous.get("recipe") == digest and _owned(old_path, previous)
             if unchanged and previous["name"] == name:
-                new_exports[region.uid] = previous
+                new_exports[region.uid] = previous.copy()
             else:
                 staged_path = Path(temporary) / name
                 if unchanged:
                     # 在提交前复制到暂存区，避免互换名称或重新编号时覆盖其他字形的源文件。
-                    import shutil
                     shutil.copyfile(old_path, staged_path)
+                    if not _owned(old_path, previous):
+                        raise FileExistsError(f"原单字文件在保存期间已改变：{old_path}")
                 else:
                     if image is None:
                         raise ValueError("图片像素尚未载入，无法生成修改后的单字。")
@@ -375,17 +725,18 @@ def sync_exports(image: Image.Image | None, record: dict, root: Path, settings: 
                         export_image(trimmed, staged_path, fmt, config["white_background"], output_dpi)
                     finally:
                         trimmed.close()
-                staged.append((staged_path, path))
-                new_exports[region.uid] = {"name": name, "recipe": digest}
+                staged.append((path, staged_path, expected_targets[name]))
+                new_exports[region.uid] = {"name": name, "recipe": digest,
+                                           "file_fingerprint": fingerprint(staged_path)}
             output.append(path)
             if progress:
                 progress(int(done * 100 / max(1, len(planned))), f"导出单字 {done}/{len(planned)}")
         check()
         if fingerprint(source) != record["fingerprint"]:
             raise ValueError("导出期间输入图片已改变，尚未覆盖现有单字文件，请重新分析。")
-        # 开始提交后，即使收到取消请求，也要完成该次提交。
-        for staged_path, path in staged:
-            staged_path.replace(path)
+        for name, expected in expected_targets.items():
+            if _export_file_stamp(folder / name) != expected:
+                raise FileExistsError(f"单字文件在保存期间已改变：{folder / name}")
         selected_ids = {r.uid for _, r in selected}
         valid_ids = {r.uid for r in regions}
         new_exports = {uid: entry for uid, entry in new_exports.items()
@@ -395,17 +746,17 @@ def sync_exports(image: Image.Image | None, record: dict, root: Path, settings: 
             if only_uids is not None and uid not in only_uids:
                 continue
             if uid not in valid_ids or uid in selected_ids:
-                old_path = folder / previous["name"]
-                if previous["name"] not in live_names and _owned(old_path, previous):
-                    old_path.unlink()
-        for _, region, name in planned:
-            new_exports[region.uid]["file_fingerprint"] = fingerprint(folder / name)
-        record["exports"] = new_exports
-        record["export_settings"] = config
-        save_record(root, record)
+                name = previous["name"]
+                if name not in live_names and name in owned:
+                    staged.append((folder / name, None, owned.pop(name)))
+        updated = {**record, "exports": new_exports, "export_settings": config}
+        # 开始提交后不再检查取消，避免记录和图片只更新一半。
+        _publish_page_exports(folder, staged, root, updated, expected_record)
+        record.update(exports=new_exports, export_settings=config)
     return output
 
 
+@time_page_stage("单字缩略图")
 def write_thumbnails(image: Image.Image, record: dict, root: Path, cancelled=lambda: False,
                      *, reuse=False, changed_uids=()) -> None:
     folder = root / ".imagelab-review" / "thumbs" / source_key(Path(record["source"]))

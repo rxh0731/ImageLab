@@ -1,7 +1,8 @@
 """查找像素完全一致或仅有微小修整的复制字形。"""
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from functools import lru_cache
 import hashlib
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -17,8 +18,7 @@ def _read_pixels(path):
             return None
         with image.crop(bounds) as cropped:
             pixels = np.array(cropped)
-    pixels[pixels[:, :, 3] == 0] = 0
-    return pixels
+    return cv2.copyTo(pixels, pixels[:, :, 3])
 
 
 def _signature(pixels):
@@ -69,23 +69,54 @@ def _near_match(first, second, left, right):
     return False
 
 
-def scan_duplicate_groups(glyphs, report):
+class DuplicateScanCache:
+    """按文件指纹复用读图结果，按像素摘要复用近似比较。"""
+
+    def __init__(self):
+        self.files = OrderedDict()
+        self.pairs = OrderedDict()
+
+    @staticmethod
+    def remember(cache, key, value, limit):
+        cache[key] = value
+        cache.move_to_end(key)
+        if len(cache) > limit:
+            cache.popitem(last=False)
+
+
+def scan_duplicate_groups(glyphs, report, *, cache=None):
     """先按裁切后像素精确分组，再比较尺寸和笔画像素高度一致的组。"""
     exact, signatures = {}, {}
+    cache = cache if cache is not None else DuplicateScanCache()
     failed = 0
     for index, glyph in enumerate(glyphs):
         if index % 16 == 0:
             report(65 * index // max(1, len(glyphs)), f"正在读取字形 {index+1} / {len(glyphs)}")
         try:
-            pixels = _read_pixels(glyph.path)
-            if pixels is None:
+            source_stamp = fingerprint(glyph.path)
+            if glyph.file_fingerprint and glyph.file_fingerprint != source_stamp:
+                failed += 1
                 continue
-            size = pixels.shape[1], pixels.shape[0]
-            digest = hashlib.sha256(repr(size).encode() + pixels.tobytes()).hexdigest()
+            key = (glyph.path, source_stamp['size'], source_stamp['mtime_ns'])
+            if key in cache.files:
+                digest, size, signature = cache.files[key]
+                cache.files.move_to_end(key)
+            else:
+                pixels = _read_pixels(glyph.path)
+                if pixels is None:
+                    continue
+                if fingerprint(glyph.path) != source_stamp:
+                    failed += 1
+                    continue
+                size = pixels.shape[1], pixels.shape[0]
+                digest_builder = hashlib.sha256(repr(size).encode())
+                digest_builder.update(pixels)
+                digest = digest_builder.hexdigest()
+                signature = signatures[digest] if digest in signatures else _signature(pixels)
+                cache.remember(cache.files, key, (digest, size, signature), 16000)
             if digest not in exact:
-                signatures[digest] = _signature(pixels)
+                signatures[digest] = signature
                 exact[digest] = []
-            source_stamp = glyph.file_fingerprint or fingerprint(glyph.path)
             exact[digest].append({"uid": glyph.uid, "label": glyph.label, "page": glyph.page,
                                   "sequence": glyph.sequence, "path": str(glyph.path),
                                   "size": list(size), "digest": digest, "source_stamp": source_stamp})
@@ -94,7 +125,12 @@ def scan_duplicate_groups(glyphs, report):
 
     @lru_cache(maxsize=48)
     def read(digest):
-        return _read_pixels(exact[digest][0]["path"])
+        entry = exact[digest][0]
+        path = Path(entry['path'])
+        if fingerprint(path) != entry['source_stamp']:
+            return None
+        pixels = _read_pixels(path)
+        return pixels if fingerprint(path) == entry['source_stamp'] else None
 
     def matches(current, other):
         a, b = signatures[current], signatures[other]
@@ -102,9 +138,17 @@ def scan_duplicate_groups(glyphs, report):
                 or abs(a[4] - b[4]) > int(max(a[4], b[4]) * .008)
                 or (a[5] ^ b[5]).bit_count() > 30):
             return False
+        key = (current, other)
+        if key in cache.pairs:
+            cache.pairs.move_to_end(key)
+            return cache.pairs[key]
         try:
             left, right = read(current), read(other)
-            return left is not None and right is not None and _near_match(a, b, left, right)
+            if left is None or right is None:
+                return False
+            found = _near_match(a, b, left, right)
+            cache.remember(cache.pairs, key, found, 64000)
+            return found
         except (OSError, ValueError, cv2.error):
             return False
 

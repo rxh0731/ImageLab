@@ -77,6 +77,7 @@ class LibraryExportStage(QWidget):
         self._preview_keys = set()
         self._prefetching = False
         self._next_thumbnails = []
+        self._position_restore = None
         self._prefetch_timer = QTimer(self, singleShot=True, interval=140)
         self._prefetch_timer.timeout.connect(self._prefetch_next)
         self.plan = None
@@ -274,8 +275,14 @@ class LibraryExportStage(QWidget):
         self.open_directory.hide()
         self._set_note("")
         self._return_to_browser()
-        self.destination.setText(str(project.exported))
-        self.search.clear()
+        restore = self._position_restore or {}
+        self.destination.setText(restore.get("destination", str(project.exported)))
+        self.search.setText(restore.get("search", ""))
+        self.source.setCurrentIndex(max(0, self.source.findData(restore.get("source", "mixed"))))
+        self.layout_choice.setCurrentIndex(max(0, self.layout_choice.findData(restore.get("layout", "page"))))
+        self.type_filter.setCurrentIndex(max(0, self.type_filter.findData(restore.get("type", None))))
+        self.sort.setCurrentIndex(max(0, self.sort.findData(restore.get("sort", None))))
+        self.confirmed_only.setChecked(bool(restore.get("confirmed_only", False)))
         spec = project.spec
         self.spec_label.setText(f"{spec['format'].upper()} · {spec['dpi']} DPI · {spec['width']} × {spec['height']} 像素")
         self._filter()
@@ -286,13 +293,19 @@ class LibraryExportStage(QWidget):
             excluded = project.duplicate_excluded_uids()
             glyphs = [glyph for glyph in project.glyphs(issues) if glyph.uid not in excluded]
             coordinated = {}
+            available = []
             for index, glyph in enumerate(glyphs):
                 if index % 32 == 0:
                     task.report(40 + round(59 * index / len(glyphs)), "正在检查统一字形")
-                path = project.coordinated_path(glyph)
+                try:
+                    path = project.coordinated_path(glyph)
+                except (OSError, ValueError) as exc:
+                    issues.append(f"{glyph.path.name} · 统一记录无法读取，已跳过：{exc}")
+                    continue
+                available.append(glyph)
                 if path:
                     coordinated[glyph.uid] = path
-            return glyphs, coordinated, issues
+            return available, coordinated, issues
 
         self._start_task(scan, self._load_done)
 
@@ -303,9 +316,55 @@ class LibraryExportStage(QWidget):
             self.page_filter.addItem("全部原图", None)
             for page in dict.fromkeys(glyph.page for glyph in self.items):
                 self.page_filter.addItem(page, page)
-        self._filter()
+        self._restore_position_after_load()
         if self.issues:
-            self._set_note(f"有 {len(self.issues)} 个条目需要核对，未加入可用字形。")
+            self._set_note(f"有 {len(self.issues)} 个条目需要核对 · {self.issues[0]}")
+
+    def set_position_restore(self, state):
+        self._position_restore = state if isinstance(state, dict) else None
+
+    def capture_position(self):
+        return {"page": self.page, "destination": self.destination.text(), "search": self.search.text(),
+                "source": self.source.currentData(), "layout": self.layout_choice.currentData(),
+                "type": self.type_filter.currentData(), "sort": self.sort.currentData(),
+                "confirmed_only": self.confirmed_only.isChecked(),
+                "page_filter": self.page_filter.currentData(), "density": self.density.currentData(),
+                "scope": self.scope.currentData(), "naming": self.naming_choice.currentData(),
+                "fields": [field.currentData() for field in self.fields],
+                "separator": self.separator.text(), "literal": self.literal.text(),
+                "checked": list(self.checked),
+                "anchor": next(iter(self.page_items), ""),
+                "scroll": self.grid.verticalScrollBar().value()}
+
+    def _restore_position_after_load(self):
+        from .workspace_position import position_index, restore_scroll
+        state, self._position_restore = self._position_restore, None
+        if not state:
+            state = {}
+        for name, key in (("page_filter", "page_filter"), ("density", "density"),
+                          ("scope", "scope"), ("naming_choice", "naming")):
+            control = getattr(self, name)
+            defaults = {"page_filter": None, "density": 72, "scope": "all", "naming": False}
+            with QSignalBlocker(control):
+                control.setCurrentIndex(max(0, control.findData(state.get(key, defaults[key]))))
+        for field, value in zip(self.fields, state.get("fields", ["character", "page", "sequence", "empty"])):
+            with QSignalBlocker(field):
+                field.setCurrentIndex(max(0, field.findData(value)))
+        self.separator.setText(state.get("separator", "-"))
+        self.literal.setText(state.get("literal", ""))
+        self.checked = set(state.get("checked", [])) & {glyph.uid for glyph in self.items}
+        self._filter()
+        target = position_index(state.get("page"))
+        anchor = next((i for i, glyph in enumerate(self.filtered) if glyph.uid == state.get("anchor")), None)
+        if anchor is not None:
+            cell = self.density.currentData() + 10
+            viewport = self.grid.viewport()
+            capacity = max(1, viewport.width() // cell) * max(1, viewport.height() // cell)
+            target = anchor // capacity
+        if target != self.page:
+            self.page = target
+            self._refresh_page()
+        restore_scroll(self.grid, state.get("scroll", 0))
 
     def _uses_coordinated(self, glyph):
         return self.source.currentData() != "extracted" and glyph.uid in self.coordinated
@@ -612,6 +671,7 @@ class LibraryExportStage(QWidget):
 
     def _set_note(self, text):
         self.note.setText(text)
+        self.note.setToolTip("\n".join(self.issues) if text and getattr(self, "issues", None) else text)
         self.note.setVisible(bool(text))
 
     def _start_task(self, job, callback, *, publishing=False):
