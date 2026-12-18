@@ -531,7 +531,11 @@ class WorkspaceLayoutTests(unittest.TestCase):
             self.assertEqual(right.topRight(), reference_top_right)
             self.assertEqual(left.left(), bounds(heading).left())
             self.assertEqual(right.right(), bounds(return_home).right())
-            self.assertEqual(right.left() - left.right() - 1, reference_gap)
+            middle = bounds(page.comparison_panel)
+            self.assertEqual(middle.left() - left.right() - 1, reference_gap)
+            self.assertEqual(right.left() - middle.right() - 1, reference_gap)
+            self.assertEqual(left.top(), middle.top())
+            self.assertEqual(middle.top(), right.top())
             self.assertTrue(page.progress.isHidden())
             page.progress.show()
             page.update_progress(50, "正在扫描原图")
@@ -606,7 +610,7 @@ class WorkspaceLayoutTests(unittest.TestCase):
         self.assertLess(page.scan_button.geometry().right(), page.action.geometry().left())
         self.assertEqual(page.action.text(), "添加原图")
         self.assertTrue(page.action.isVisible())
-        self.assertEqual(page.scan_header.indexOf(page.filter), page.scan_header.count() - 1)
+        self.assertEqual(page.result_header.indexOf(page.filter), page.result_header.count() - 1)
         self.assertEqual(page.filter.currentText(), "全部图片")
         self.assertTrue(page.filter.isVisible())
         self.assertLess(page.filter.geometry().bottom(), page.table.geometry().top())
@@ -615,7 +619,7 @@ class WorkspaceLayoutTests(unittest.TestCase):
         assert_frame_alignment("新建字库")
         self.assertIs(page.scan_button.parentWidget(), page.form)
         self.assertIs(page.action.parentWidget(), page.form)
-        self.assertGreaterEqual(page.scan_header.indexOf(page.filter), 0)
+        self.assertGreaterEqual(page.result_header.indexOf(page.filter), 0)
 
     def test_append_originals_keeps_library_settings_and_skips_duplicates(self):
         home = self.window.project_home
@@ -1858,7 +1862,7 @@ class WorkspaceLayoutTests(unittest.TestCase):
         for row in (first, last):
             box = canvas._display_rect(row)
             point = (QPointF(box.left(), box.top() + box.height() * .25) * snapshot.devicePixelRatio()).toPoint()
-            self.assertEqual(rendered.pixelColor(point).name(), "#4da3ff")
+            self.assertEqual(rendered.pixelColor(point).name(), "#6db8f4")
         click_box(last, Qt.KeyboardModifier.ShiftModifier)
         self.assertEqual(panel.selected_rows(), [first])
         click_box(skipped, Qt.KeyboardModifier.ControlModifier)

@@ -57,7 +57,7 @@ class GlyphWall(QWidget):
     COLUMNS, ROWS = 8, 3
 
     def __init__(self):
-        super().__init__()
+        super().__init__(objectName="glyphWall")
         self.inner = QWidget(self)
         self.grid = QGridLayout(self.inner)
         self.grid.setContentsMargins(0, 0, 0, 0)
@@ -135,10 +135,10 @@ class GlyphCell(QWidget):
         square = QRectF(x-gx*unit/2,y-gy*unit/2,gx*unit,gy*unit)
         with QPainter(self) as p:
             p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
-            p.setPen(QPen(QColor("#76aff5" if active else "#39434f"),1))
-            p.setBrush(QColor("#24415a" if active else "#252b33"))
+            p.setPen(QPen(QColor("#75b9ee" if active else "#40505f"),1))
+            p.setBrush(QColor("#2b4358" if active else "#202c36"))
             p.drawRoundedRect(QRectF(self.rect()).adjusted(.5,.5,-.5,-.5),4,4)
-            p.fillRect(paper,QColor("#f7f4ee"))
+            p.fillRect(paper,QColor("#ebe4d6"))
             p.setPen(QPen(QColor("#bc9190"),1))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRect(square)

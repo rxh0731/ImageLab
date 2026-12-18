@@ -73,25 +73,25 @@ class PageJumpSpinBox(NoWheelSpinBox):
             QSpinBox[pageJump="true"],
             QSpinBox[pageJump="true"] QLineEdit {
                 padding:0 0 0 6px;
-                background:#2b333d;
-                color:#e6e9ed;
-                selection-background-color:#46627e;
+                background:#2a3845;
+                color:#eff5fb;
+                selection-background-color:#2a4257;
                 selection-color:#ffffff;
             }
             QSpinBox[pageJump="true"]::up-button {
                 subcontrol-origin:border; subcontrol-position:top right;
                 width:26px; height:17px;
-                background:#2b333d; border-left:1px solid #46515d;
+                background:#2a3845; border-left:1px solid #40505f;
             }
             QSpinBox[pageJump="true"]::down-button {
                 subcontrol-origin:border; subcontrol-position:bottom right;
                 width:26px; height:17px;
-                background:#2b333d; border-left:1px solid #46515d;
+                background:#2a3845; border-left:1px solid #40505f;
             }
             QSpinBox[pageJump="true"]::up-button:hover,
-            QSpinBox[pageJump="true"]::down-button:hover { background:#35404c; }
+            QSpinBox[pageJump="true"]::down-button:hover { background:#2b455b; }
             QSpinBox[pageJump="true"]::up-button:pressed,
-            QSpinBox[pageJump="true"]::down-button:pressed { background:#405264; }
+            QSpinBox[pageJump="true"]::down-button:pressed { background:#2a4257; }
         """)
 
     def paintEvent(self, event):

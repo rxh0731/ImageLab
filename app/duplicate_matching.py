@@ -118,7 +118,8 @@ def scan_duplicate_groups(glyphs, report, *, cache=None):
                 signatures[digest] = signature
                 exact[digest] = []
             exact[digest].append({"uid": glyph.uid, "label": glyph.label, "page": glyph.page,
-                                  "sequence": glyph.sequence, "path": str(glyph.path),
+                                  "sequence": glyph.sequence, "grid_code": glyph.grid_code,
+                                  "path": str(glyph.path),
                                   "size": list(size), "digest": digest, "source_stamp": source_stamp})
         except (OSError, ValueError, cv2.error):
             failed += 1

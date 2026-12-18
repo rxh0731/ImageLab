@@ -34,7 +34,7 @@ def spin(low, high, value):
 def card():
     frame = QFrame(objectName="libraryCard")
     layout = QVBoxLayout(frame)
-    layout.setContentsMargins(14, 12, 14, 12)
+    layout.setContentsMargins(10, 10, 10, 10)
     layout.setSpacing(8)
     return frame, layout
 
@@ -155,6 +155,9 @@ class CreateLibraryDialog(QDialog):
         self.error = QLabel()
         self.error.setWordWrap(True)
         root.addWidget(self.error)
+        if embedded:
+            self.setObjectName("embeddedImportForm")
+            root.addStretch(1)
         if not embedded:
             actions = QHBoxLayout()
             actions.addStretch()
@@ -321,12 +324,13 @@ class LibraryImportPage(QWidget):
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(4)
         self.left, self.left_layout = card()
-        self.left.setFixedWidth(420)
+        self.left.setFixedWidth(372)
         body.addWidget(self.left)
         right, self.scan_layout = card()
+        self.comparison_panel = right
         right_layout = self.scan_layout
         top = self.scan_header = QHBoxLayout()
-        top.addWidget(heading("扫描与查重"))
+        top.addWidget(heading("候选图片与匹配图片"))
         top.addStretch()
         self.reset_preview_button = button("", self.reset_previews)
         self.reset_preview_button.setIcon(fit_view_icon())
@@ -341,9 +345,8 @@ class LibraryImportPage(QWidget):
         self.filter = NoWheelComboBox()
         self.filter.addItems(["全部图片", "仅看重复", "仅看读取失败"])
         self.filter.currentIndexChanged.connect(self.show_scan)
-        top.addWidget(self.filter)
         self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["候选图片", "匹配图片或原因", "导入状态"])
+        self.table.setHorizontalHeaderLabels(["候选图片", "匹配或原因", "状态"])
         self.table.setWordWrap(False)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -351,9 +354,10 @@ class LibraryImportPage(QWidget):
         self.table.verticalHeader().hide()
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.table.currentCellChanged.connect(self.preview_row)
-        right_layout.addWidget(self.table, 2)
         previews = QHBoxLayout()
+        previews.setSpacing(8)
         self.views = []
         self.preview_filenames = []
         for name, empty in (("候选图片", "未选择候选图片"), ("匹配图片", "暂无匹配图片")):
@@ -370,14 +374,32 @@ class LibraryImportPage(QWidget):
             view.view_changed.connect(peer.set_view_state)
             view.zoomed_in.connect(self.queue_high_res)
             view.high_res_finished.connect(self.load_high_res)
-        right_layout.addLayout(previews, 3)
+        right_layout.addLayout(previews, 1)
+        right_layout.addWidget(QLabel("滚轮平移 · 空格＋左键拖动 · Alt＋滚轮同步缩放", objectName="muted"))
         body.addWidget(right, 1)
+        results, result_layout = card()
+        results.setMinimumWidth(250)
+        results.setMaximumWidth(340)
+        results.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+        result_header = self.result_header = QHBoxLayout()
+        result_header.addWidget(heading("扫描结果"), 1)
+        result_header.addWidget(self.filter)
+        result_layout.addLayout(result_header)
+        self.scan_summary = QLabel("等待扫描原图目录", wordWrap=True)
+        self.scan_summary.setProperty("notice", "info")
+        result_layout.addWidget(self.scan_summary)
+        result_layout.addWidget(self.table, 1)
+        duplicate_note = QLabel("完全重复的图片会跳过，同名的不同图片仍可导入。", wordWrap=True)
+        duplicate_note.setProperty("notice", "warn")
+        result_layout.addWidget(duplicate_note)
+        body.addWidget(results)
         root.addLayout(body, 1)
         self.cancel_button = button("取消扫描", self.cancel_task)
         self.cancel_button.hide()
         footer = TaskProgressLine("", self.cancel_button)
         self.note, self.progress = footer.message, footer.bar
         self.action = button("创建并导入", self.start_import, True)
+        self.action.setObjectName("save")
         root.addWidget(footer)
 
     def open(self, project=None):
@@ -442,6 +464,12 @@ class LibraryImportPage(QWidget):
                 for col, caption in enumerate((path.relative_to(self.scan.source).as_posix(), description, status)):
                     item = QTableWidgetItem(caption)
                     item.setToolTip(caption)
+                    if col == 2:
+                        colors = {"可导入": ("#24553f", "#bdebd6"), "重复 · 跳过": ("#68461e", "#ffd590"),
+                                  "读取失败": ("#65332f", "#ffc3bc")}
+                        background, foreground = colors[status]
+                        item.setBackground(QColor(background))
+                        item.setForeground(QColor(foreground))
                     self.table.setItem(row, col, item)
                 self.table.item(row, 0).setData(Qt.ItemDataRole.UserRole, (path, match))
             if rows:
@@ -452,6 +480,8 @@ class LibraryImportPage(QWidget):
                 self.table.selectRow(target)
                 restore_scroll(self.table, state.get("scroll", 0))
         count = len(self.scan.available) if self.scan else 0
+        self.scan_summary.setText(f"可导入 {count} 张 · 重复 {len(self.scan.duplicates)} 张 · "
+                                  f"读取失败 {len(self.scan.failed)} 张" if self.scan else "等待扫描原图目录")
         self.scan_button.setEnabled(bool(self.form and self.form.source.text()) and not self.home.task)
         self.action.setEnabled(bool(count) and not self.home.task)
         action = "添加原图" if self.project else "创建并导入"

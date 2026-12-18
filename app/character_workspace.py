@@ -455,11 +455,11 @@ class CharacterWorkspace(QWidget):
         context_layout.addLayout(action_row)
         root.addWidget(context_panel)
         self.body = QHBoxLayout()
+        self.body.setSpacing(8)
         self.project_actions = QWidget(objectName="contextPanel")
-        self.project_actions.setFixedWidth(290)
+        self.project_actions.setFixedWidth(255)
         self.project_actions_layout = QVBoxLayout(self.project_actions)
         self.project_actions_layout.setSpacing(4)
-        self.project_actions.setStyleSheet("QPushButton { min-height: 24px; }")
         self.project_stage_heading = QLabel("分字设置", objectName="libraryHeading")
         self.project_actions_layout.addWidget(self.project_stage_heading)
         self._stage_controls = {"extract": [], "ocr": []}
@@ -717,15 +717,14 @@ class CharacterWorkspace(QWidget):
     def _update_stage_labels(self):
         extraction = self.workflow_stage == "extract"
         library_layout = not self.project_actions.isHidden()
-        self.project_page_separator.setVisible(library_layout and extraction)
+        self.project_page_separator.setVisible(library_layout)
         self.project_file_filter.setVisible(library_layout and extraction)
         self.library_actions.setVisible(library_layout and not extraction)
         if library_layout:
             for control in (self.analyze_button, self.batch_button):
                 self.library_actions_layout.removeWidget(control)
                 self.project_page_actions.removeWidget(control)
-                target = self.project_page_actions if extraction else self.library_actions_layout
-                target.addWidget(control)
+                self.project_page_actions.addWidget(control)
             if not extraction:
                 self.library_actions_layout.insertWidget(2, self.export_button)
         self.project_files.setToolTip("显示已有初始化图" if extraction else "显示已保存单字的页面")
@@ -1939,7 +1938,7 @@ class CharacterWorkspace(QWidget):
             self.page_label.setMinimumWidth(48 if extraction else 68)
             self.panel.arrange_library_review(self.file_label, self.nav_widget, self._page_threshold(),
                 stage=self.workflow_stage, order_manual=record.get("order_manual", False),
-                save_button=self.export_button if extraction else None)
+                save_button=self.export_button)
             if extraction:
                 # 通过审核沿用面板的分字审核逻辑，并在确认后自动保存当前页。
                 self.panel.confirm_page_button.clicked.connect(self._approve_extraction_page)

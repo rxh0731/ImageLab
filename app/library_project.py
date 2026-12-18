@@ -21,8 +21,8 @@ import warnings
 
 from .character_project import (DEFAULT_SETTINGS, SEGMENTATION_ADJUSTMENTS, SEGMENTATION_POSTPROCESS_VERSION,
                                 analyze_page, fingerprint,
-                                load_record, record_path, thumbnail_path)
-from .character_order import ordered_character_records
+                                load_record, record_path, regions_from_record, thumbnail_path)
+from .character_order import number_character_regions, ordered_character_records
 from .exporting import export_image, read_dpi
 from .ocr_models import DEFAULT_MODEL, MODELS, model_info, pipeline_info
 from .ocr import is_single_cjk
@@ -535,6 +535,7 @@ class Glyph:
     file_fingerprint: dict | None = None
     sequence: int = 0
     original_label: str | None = None
+    grid_code: str = ""
 
 
 class LibraryProject:
@@ -1013,6 +1014,13 @@ class LibraryProject:
             page_name = self.initialized_page(page).name
             folder = directory / page.stem
             margin = params.get("margin_percent", 10)
+            if regions and all(all(key in region for key in ("x", "y", "width", "height")) for region in regions):
+                numbered = number_character_regions(
+                    regions, record.get("reading_order", "vertical_rl"),
+                    box=lambda item: (item["x"], item["y"], item["width"], item["height"]))
+                grid_codes = {region["uid"]: code for region, code in numbered}
+            else:
+                grid_codes = {}
             for sequence, region in enumerate(regions, 1):
                 if not isinstance(region, dict) or not all(isinstance(region.get(key), str)
                                                             for key in ("uid", "label", "status")):
@@ -1041,7 +1049,8 @@ class LibraryProject:
                         and correction.get("original") == label) else None
                     yield Glyph(uid, corrected or label, page_name,
                                 path, region["status"], margin, expected, sequence,
-                                label if corrected and corrected != label else None)
+                                label if corrected and corrected != label else None,
+                                grid_codes.get(uid, ""))
                 elif issues is not None:
                     issues.append(f"{name} · 单字图片缺失或已修改，请更新单字导出")
 

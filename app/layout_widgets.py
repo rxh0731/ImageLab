@@ -36,7 +36,6 @@ class TaskProgressLine(QWidget):
         self.bar.setRange(0, 100)
         self.bar.setFixedHeight(26)
         self.bar.setTextVisible(False)
-        self.bar.setStyleSheet("QProgressBar::chunk { background:#286451; }")
         row.addWidget(self.bar, 0, 0)
         self.bar.hide()
         self.message = TaskProgressMessage()

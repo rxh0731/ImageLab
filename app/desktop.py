@@ -63,6 +63,7 @@ from .segmentation import (CharacterRegion, crop_character, export_character_reg
 from .ocr import ENGINE_NAME, get_recognizer, is_single_cjk
 from .timing import write_timing
 from .diagnostics import diagnostic_event
+from .workbench_theme import AMBER, BLUE, GREEN, LINE, MUTED, PREVIEW, SIDEBAR_WIDTH, TEXT, WORKBENCH_STYLE
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -264,7 +265,6 @@ def build_preview_panel(view: ImageView, filename: PreviewFilenameLabel, control
     layout.setSpacing(6)
     label = title if title is not None else QLabel(view.title)
     label.setObjectName("previewLabel")
-    label.setStyleSheet("font-size:13px;font-weight:600;color:#e6e9ed;padding-left:3px;")
     header = QGridLayout()
     header.setHorizontalSpacing(0)
     header.addWidget(label, 0, 0, Qt.AlignmentFlag.AlignLeft)
@@ -286,7 +286,7 @@ def fit_view_icon() -> QIcon:
     icon.fill(Qt.GlobalColor.transparent)
     with QPainter(icon) as painter:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        pen = QPen(QColor("#e6e9ed"))
+        pen = QPen(QColor(TEXT))
         pen.setWidthF(2.5)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         painter.setPen(pen)
@@ -533,21 +533,21 @@ class ImageView(QWidget):
 
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#1c2229"))
+        painter.fillRect(self.rect(), QColor(PREVIEW))
         if self._loading_timer.isActive():
             circle = QRectF(0, 0, 32, 32)
             circle.moveCenter(QRectF(self.rect()).center())
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(QPen(QColor("#46515d"), 3))
+            painter.setPen(QPen(QColor(LINE), 3))
             painter.drawEllipse(circle)
-            pen = QPen(QColor("#e6e9ed"), 3)
+            pen = QPen(QColor(BLUE), 3)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             painter.setPen(pen)
             painter.drawArc(circle, self._loading_angle * 16, 105 * 16)
             return
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         if self.pixmap.isNull():
-            painter.setPen(QColor("#aab3bd"))
+            painter.setPen(QColor(MUTED))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.empty_message)
             return
         rect = self._image_rect()
@@ -563,7 +563,7 @@ class ImageView(QWidget):
             painter.drawEllipse(self._cursor_position, radius, radius)
             painter.setPen(QPen(QColor("white"), 1))
             painter.drawEllipse(self._cursor_position, radius, radius)
-        painter.setPen(QColor("#aab3bd"))
+        painter.setPen(QColor(MUTED))
         zoom_text = f"缩放 {round(self.zoom / max(1e-6, self.fit_scale()) * 100)}%"
         if self.show_navigation_hint:
             zoom_text += " · Alt+滚轮缩放 · 空格+拖动平移"
@@ -1048,10 +1048,11 @@ class OriginalThumbnailList(QListWidget):
 
     def __init__(self) -> None:
         super().__init__()
+        self.setObjectName("pageList")
         self.setIconSize(QSize(56, 44))
         self.setUniformItemSizes(True)
         placeholder = QPixmap(self.iconSize())
-        placeholder.fill(QColor("#2b3542"))
+        placeholder.fill(QColor("#2a3845"))
         self.placeholder = QIcon(placeholder)
         self._icons = OrderedDict()
         self._thumbnail_worker = None
@@ -1489,6 +1490,7 @@ class RegionPreviewWidget(QWidget):
         preview.close()
         self.regions = regions
         self.region_numbers = []
+        self.library_workbench = False
         self.editing_enabled = True
         self.show_recognized_labels = True
         self.selected = -1
@@ -2006,7 +2008,7 @@ class RegionPreviewWidget(QWidget):
             ImageView.paintEvent(self, event)
             return
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#12161b"))
+        painter.fillRect(self.rect(), QColor(PREVIEW))
         if self.pixmap.isNull():
             return
         canvas = self._image_rect()
@@ -2017,22 +2019,26 @@ class RegionPreviewWidget(QWidget):
         for index in order:
             region = self.regions[index]
             if index in selected:
-                color = QColor("#4da3ff")
+                color = QColor(BLUE)
             elif self.confidence_threshold is not None and region.ocr_pending:
                 color = QColor("#a6bdf5")
             elif self.segmentation_review_mode:
-                color = QColor("#62c6a0" if region.segmentation_reviewed else "#f4a261")
+                color = QColor(GREEN if region.segmentation_reviewed else AMBER)
             elif self.confidence_threshold is None:
-                color = QColor("#62c6a0" if region.status == "已确认" else "#f4a261")
+                color = QColor(GREEN if region.status == "已确认" else AMBER)
             elif region.recognition_score >= self.confidence_threshold and region.recognition_score > 0:
-                color = QColor("#62c6a0")
+                color = QColor(GREEN)
             else:
-                color = QColor("#f4a261")
+                color = QColor(AMBER)
             pen = QPen(color, 3 if index in selected else 2)
             if index not in selected and self.confidence_threshold is not None and region.ocr_pending:
                 pen.setStyle(Qt.PenStyle.DashLine)
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
+            if self.library_workbench:
+                fill = QColor(color)
+                fill.setAlpha(24 if index in selected else 12)
+                painter.setBrush(fill)
             if region.boundary_mode == "polygon" and region.polygon:
                 groups = self._region_polygon_display_groups(region, canvas)
                 for points in groups:
@@ -2057,9 +2063,10 @@ class RegionPreviewWidget(QWidget):
                 metrics = painter.fontMetrics()
                 badge = QRectF(rect.left() + 5, max(0, rect.top() - metrics.height() - 4),
                                metrics.horizontalAdvance(number) + 8, metrics.height() + 4)
-                painter.setBrush(QColor("#20262e"))
+                badge_color = "#a96c28" if index not in selected and color == QColor(AMBER) else "#2f7ab2"
+                painter.setBrush(QColor(badge_color))
                 painter.drawRoundedRect(badge, 3, 3)
-                painter.setPen(QColor("#f3f5f7"))
+                painter.setPen(QColor(TEXT))
                 painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, number)
                 painter.setPen(Qt.PenStyle.NoPen)
             if self.editing_enabled and index == self.selected and not (region.boundary_mode == "polygon" and region.polygon):
@@ -2071,7 +2078,7 @@ class RegionPreviewWidget(QWidget):
                     painter.drawRect(QRectF(point.x() - handle / 2, point.y() - handle / 2, handle, handle))
         if self.editing_enabled and self.boundary_mode == "polygon" and self.selected >= 0 and self._polygon_points:
             groups = self._polygon_display_groups(canvas)
-            painter.setPen(QPen(QColor("#4da3ff"), 3))
+            painter.setPen(QPen(QColor(BLUE), 3))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             for points in groups:
                 painter.drawPolygon(points)
@@ -2079,9 +2086,10 @@ class RegionPreviewWidget(QWidget):
             for points in groups:
                 for point in points:
                     painter.drawEllipse(point, 5, 5)
-        painter.setPen(QColor("#aab3bd"))
-        painter.drawText(12, self.height() - 12,
-                         f"缩放 {round(self.zoom * 100)}% · Alt+滚轮缩放 · 空格+拖动平移")
+        if not self.library_workbench:
+            painter.setPen(QColor(MUTED))
+            painter.drawText(12, self.height() - 12,
+                             f"缩放 {round(self.zoom * 100)}% · Alt+滚轮缩放 · 空格+拖动平移")
         painter.end()
 
 
@@ -2115,7 +2123,7 @@ class ReferenceCandidateLabel(QLabel):
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setMinimumWidth(28)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setStyleSheet("QLabel { color:#cce4ff; background:#243b54; border:1px solid #4977a4; border-radius:4px; font-size:19px; }")
+        self.setStyleSheet("QLabel { color:#ffd590; background:#68461e; border:1px solid #dfa050; border-radius:4px; font-size:19px; }")
         self.setAccessibleName(f"经文候选“{character}”；悬停查看上下文，双击填入文字框")
         self.setToolTip(f"可能对应片段：\n{excerpt}\n\n双击将候选字填入识别文字框。")
 
@@ -2388,6 +2396,7 @@ class CharacterReviewPanel(QWidget):
         self.preview.segmentation_review_mode = self.extraction_only
         self.preview.show_recognized_labels = not self.extraction_only
         self.preview.editing_enabled = self.extraction_only
+        self.preview.library_workbench = True
         self.preview.region_double_clicked.disconnect(self.toggle_region_status)
         if self.extraction_only:
             self.preview.region_double_clicked.connect(self._toggle_extraction_row_review)
@@ -2435,26 +2444,40 @@ class CharacterReviewPanel(QWidget):
             bottom_toolbar.addWidget(navigation, 0, 2, Qt.AlignmentFlag.AlignRight)
             self.preview_column.addLayout(bottom_toolbar)
         else:
+            self.review_body.removeItem(self.preview_column)
+            self.preview_column.setParent(None)
+            self.preview_frame = QFrame(objectName="panel")
+            self.preview_frame.setLayout(self.preview_column)
+            self.preview_column.setContentsMargins(9, 9, 9, 9)
+            self.review_body.insertWidget(0, self.preview_frame, 3)
             toolbar = QGridLayout()
-            for column in range(3):
-                toolbar.setColumnStretch(column, 1)
-            toolbar.addLayout(self.region_tools, 0, 0)
-            toolbar.setColumnMinimumWidth(2, self.region_tools.minimumSize().width())
+            toolbar.setColumnStretch(1, 1)
+            source_label = QLabel("高清预览", objectName="muted")
+            fit.setFixedSize(40, 32)
+            side_width = max(source_label.sizeHint().width(), fit.width())
+            toolbar.setColumnMinimumWidth(0, side_width)
+            toolbar.setColumnMinimumWidth(2, side_width)
+            toolbar.addWidget(source_label, 0, 0)
             filename.setAlignment(Qt.AlignmentFlag.AlignCenter)
             filename.show()
             toolbar.addWidget(filename, 0, 1)
             toolbar.addWidget(fit, 0, 2, Qt.AlignmentFlag.AlignRight)
             self.preview_column.insertLayout(0, toolbar)
+            self.preview_column.insertWidget(1, QLabel("点选右侧字形，在整页中定位", objectName="muted"))
             self.preview_column.addWidget(navigation)
 
+        hint = QLabel("滚轮平移 · 空格＋左键拖动 · Alt＋滚轮缩放", objectName="muted")
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_column.insertWidget(self.preview_column.count() - 1, hint)
+
         self.result_widget = QWidget(objectName="contextPanel")
-        self.result_widget.setFixedWidth(284)
+        self.result_widget.setFixedWidth(350 if not self.extraction_only else 260)
         side = QVBoxLayout(self.result_widget)
-        side.setContentsMargins(6, 6, 6, 6)
+        side.setContentsMargins(9, 9, 9, 9)
         side.setSpacing(5)
         heading = QHBoxLayout()
         heading.addWidget(QLabel("单字列表" if self.extraction_only else "识别结果", objectName="libraryHeading"), 1)
-        self.confirm_page_button = QPushButton("确认本页")
+        self.confirm_page_button = QPushButton("确认本页", objectName="primary")
         self.confirm_page_button.setToolTip("确认当前页全部有效文字，包含筛选隐藏的文字。")
         self.confirm_page_button.clicked.connect(self.confirm_page_review)
         heading.addWidget(self.confirm_page_button)
@@ -2467,7 +2490,6 @@ class CharacterReviewPanel(QWidget):
         for button in (self.reference_page_button, self.reference_library_button):
             button.setCheckable(True)
             button.setAutoExclusive(True)
-            button.setStyleSheet("QPushButton:checked { background:#273e54; border-color:#5985ad; color:#d7eeff; }")
             button.hide()
             views.addWidget(button)
         self.reference_page_button.setChecked(True)
@@ -2506,15 +2528,17 @@ class CharacterReviewPanel(QWidget):
         self.reference_hint.hide()
         side.addWidget(self.reference_hint)
         self.result_table = CharacterResultTable(0, 3)
-        self.result_table.setHorizontalHeaderLabels(["审核/编号", "单字", "识别"])
+        self.result_table.setHorizontalHeaderLabels(["审核/行列号", "单字", "识别"])
         self.result_table.verticalHeader().hide()
-        self.result_table.verticalHeader().setDefaultSectionSize(52)
+        self.result_table.verticalHeader().setDefaultSectionSize(42)
         header = self.result_table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         header.setMinimumSectionSize(0)
-        self.result_table.setColumnWidth(0, 62)
+        self.result_table.setColumnWidth(0, 92)
         self.result_table.setColumnWidth(1, 39)
         self.result_table.setColumnWidth(2, 38)
+        self.result_table.setShowGrid(False)
+        self.result_table.setAlternatingRowColors(True)
         self.result_table.setIconSize(QSize(34, 34))
         self.result_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.result_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -2549,13 +2573,15 @@ class CharacterReviewPanel(QWidget):
         self.review_feedback.setWordWrap(True)
         self.review_feedback.hide()
         side.addWidget(self.review_feedback)
+        self.review_body.setSpacing(8)
         self.review_body.addWidget(self.result_widget)
         if self.extraction_only:
-            self.result_widget.setFixedWidth(236)
+            self.result_widget.setFixedWidth(260)
             self.confirm_page_button.setText("通过审核")
             self.confirm_page_button.setToolTip("确认当前页所有单字边界，确认后自动保存；不涉及 OCR 文字识别。")
-            self.result_table.setHorizontalHeaderLabels(["分字审核", "单字", "保存序号"])
+            self.result_table.setHorizontalHeaderLabels(["分字审核/行列号", "单字", "保存序号"])
             self.result_table.setColumnWidth(2, 76)
+            header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
             self.confidence_filter.hide()
             self.review_filter.hide()
             self.reference_context.hide()
@@ -2574,6 +2600,8 @@ class CharacterReviewPanel(QWidget):
         else:
             for control in (self.merge_button, self.split_button, self.delete_button, self.add_button):
                 control.hide()
+        if save_button is not None and not self.extraction_only:
+            self.result_widget.layout().addWidget(save_button)
         self.refresh_table()
 
     def move_sequence(self, delta):
@@ -2595,11 +2623,11 @@ class CharacterReviewPanel(QWidget):
         review_characters = getattr(self, "review_characters", ())
         if (review_characters and not region.manually_reviewed and is_single_cjk(region.label)
                 and region.label not in review_characters):
-            return "低置信筛选 · 字表外待核对", "#f4a261"
+            return "低置信筛选 · 字表外待核对", AMBER
         score = region.recognition_score or 0.0
         if score > 0 and score >= self.preview.confidence_threshold:
-            return f"高置信 {score:.2f}", "#62c6a0"
-        return (f"低置信 {score:.2f}" if score > 0 else "低置信 · 无候选"), "#f4a261"
+            return f"高置信 {score:.2f}", GREEN
+        return (f"低置信 {score:.2f}" if score > 0 else "低置信 · 无候选"), AMBER
 
     def _filter_results(self):
         if self.extraction_only:
@@ -2806,6 +2834,7 @@ class CharacterReviewPanel(QWidget):
             thumb = QTableWidgetItem()
             thumb.setBackground(QColor("white"))
             field = CharacterResultEdit("" if region.ocr_pending or region.label == "未识别" else region.label)
+            field.setProperty("glyphEntry", True)
             field.setPlaceholderText("待重识别" if region.ocr_pending else "填写文字")
             field.setReadOnly(region.ocr_pending)
             field.setAccessibleName(f"编辑编号 {code} 的文字")
@@ -2843,6 +2872,7 @@ class CharacterReviewPanel(QWidget):
         for row, region in enumerate(self.regions):
             number = QTableWidgetItem(self.preview.region_numbers[row])
             number.setData(Qt.ItemDataRole.UserRole, region.uid)
+            number.setToolTip(f"当前文字行列号：{self.preview.region_numbers[row]}")
             table.setItem(row, 0, number)
             thumb = QTableWidgetItem()
             thumb.setBackground(QColor("white"))
@@ -2871,7 +2901,7 @@ class CharacterReviewPanel(QWidget):
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Checked if region.segmentation_reviewed else Qt.CheckState.Unchecked)
             state = "分字已审核" if region.segmentation_reviewed else "分字待审核"
-            item.setForeground(QColor("#62c6a0" if region.segmentation_reviewed else "#f4a261"))
+            item.setForeground(QColor(GREEN if region.segmentation_reviewed else AMBER))
             item.setToolTip(f"{state}。勾选表示已检查该字的分割边界，与 OCR 文字识别无关。")
         table.blockSignals(blocked)
 
@@ -2986,7 +3016,7 @@ class CharacterReviewPanel(QWidget):
         columns = 5 if self.reference_enabled else 3
         if table.columnCount() != columns:
             table.setColumnCount(columns)
-            headers = ["审核/编号", "单字", "识别"]
+            headers = ["审核/行列号", "单字", "识别"]
             if self.reference_enabled:
                 headers.extend(("候选", "核对状态"))
                 table.setColumnWidth(3, 38)
@@ -3809,53 +3839,16 @@ class MainWindow(QMainWindow):
             show_message(self, QMessageBox.Icon.Warning, "无法打开字库阶段", str(exc))
 
     def _build_ui(self) -> None:
-        self.setStyleSheet("""
-            QMainWindow, QWidget { background:#171b20; color:#e6e9ed; font-family:'Microsoft YaHei'; }
-            QLabel { background:transparent; }
-            QFrame#panel { background:#222831; border:1px solid #39424d; border-radius:7px; }
-            QFrame#libraryCard { background:#202630; border:1px solid #37404d; border-radius:8px; }
-            QFrame#libraryCreateCard { background:#202a36; border:1px solid #4d8cda; border-radius:8px; }
-            QFrame#libraryAlgorithmCard { background:#2a2438; border:1px solid #8b63c7; border-radius:8px; }
-            QFrame#libraryWorkflowGroup { background:#1d252e; border:1px solid #526477; border-radius:10px; }
-            QFrame#libraryCard QLabel { background:transparent; }
-            QHeaderView::section { background:#282f3a; color:#dbe4ee; border:0; border-right:1px solid #37404d; padding:5px; }
-            QTableWidget { alternate-background-color:#202630; gridline-color:#37404d; selection-background-color:#284b70; }
-            QLabel#libraryHeading { font-size:18px; font-weight:700; color:#f1f4f8; }
-            QPushButton#libraryPrimary { background:#245da4; border-color:#4d8cda; color:white; font-weight:600; }
-            QPushButton#algorithmPrimary { background:#6842a6; border-color:#a98bd9; color:white; font-weight:600; }
-            QPushButton#algorithmPrimary:hover { background:#7950bc; border-color:#c2a8eb; }
-            QPushButton#libraryPrimary:disabled { background:#252b34; color:#8794a5; border-color:#343c47; }
-             QWidget#contextPanel { background:#20242b; border:1px solid #39424d; border-radius:7px; }
-            QLabel#title { font-size:20px; font-weight:600; color:#f3f5f7; }
-            QLabel#muted { color:#aab3bd; font-size:12px; }
-            QPushButton { min-height:30px; padding:0 10px; border:1px solid #46515d; border-radius:5px; background:#2b333d; color:#e6e9ed; }
-            QPushButton:hover { border-color:#d07855; color:#f0b59d; background:#343e49; }
-            QPushButton:disabled { color:#6f7a86; border-color:#303943; background:#20262d; }
-            QPushButton#primary { background:#a94f36; color:white; border-color:#c46648; font-weight:600; }
-            QPushButton#primary:hover { background:#bd6044; }
-            QPushButton#save { background:#287b68; color:white; border-color:#3d9a82; font-weight:600; }
-            QPushButton#save:enabled:hover { background:#35947b; }
-            QPushButton#save:disabled { color:#6f7a86; border-color:#303943; background:#20262d; }
-             QPushButton#quiet { background:#202832; color:#acbacb; border-color:#39424d; }
-             QPushButton#quiet:hover { background:#2b3744; color:#d7eaff; }
-             QPushButton#active { background:#284b70; color:#d7eaff; border-color:#466995; }
-            QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox { min-height:30px; border:1px solid #46515d; border-radius:5px; padding:0 8px; background:#1c2229; color:#e6e9ed; }
-            QComboBox QAbstractItemView { background:#252d36; color:#e6e9ed; selection-background-color:#a94f36; }
-            QTabBar::tab { padding:8px 18px; color:#acbacb; background:#202832; border:1px solid #39424d; }
-            QTabBar::tab:selected { background:#284b70; color:#d7eaff; border-bottom:3px solid #75baff; }
-            QTabWidget::pane { border:0; }
-            QCheckBox { spacing:8px; color:#dce1e6; }
-            QProgressBar { height:7px; border:0; border-radius:3px; background:#303943; color:#e6e9ed; }
-            QProgressBar::chunk { border-radius:3px; background:#3d896f; }
-        """)
-        root = QWidget()
+        self.setStyleSheet(WORKBENCH_STYLE)
+        root = QWidget(objectName="workbench")
         outer = QVBoxLayout(root)
         outer.setContentsMargins(12, 8, 12, 8)
-        outer.setSpacing(6)
+        outer.setSpacing(8)
 
-        header_widget = QWidget()
+        header_widget = QWidget(objectName="workbenchHeader")
         self.workspace_header = header_widget
         header = QHBoxLayout(header_widget)
+        header.setContentsMargins(0, 5, 0, 5)
         title = QLabel("ImageLab · 文献图像工作台")
         title.setObjectName("title")
         header.addWidget(title)
@@ -3879,15 +3872,16 @@ class MainWindow(QMainWindow):
         self.reset_view_button.setToolTip("重置视图 · 适合窗口")
         self.reset_view_button.setAccessibleName("重置视图")
         self.reset_view_button.clicked.connect(self.reset_views)
-        return_home = QPushButton("返回首页")
+        return_home = QPushButton("返回首页", objectName="quiet")
         return_home.clicked.connect(self.show_library_home)
         header.addWidget(return_home)
         outer.addWidget(header_widget)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setHandleWidth(8)
         splitter.setChildrenCollapsible(False)
         self.cleanup_project_sidebar = QFrame(objectName="libraryCard")
-        self.cleanup_project_sidebar.setFixedWidth(302)
+        self.cleanup_project_sidebar.setFixedWidth(SIDEBAR_WIDTH)
         files_layout = QVBoxLayout(self.cleanup_project_sidebar)
         files_layout.addWidget(QLabel("抠图与审核", objectName="libraryHeading"))
         files_layout.addWidget(QLabel("当前图片抠图算法"))
@@ -4117,7 +4111,7 @@ class MainWindow(QMainWindow):
         self.page_label.setMinimumWidth(105)
         self.page_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         paging.addWidget(self.page_label)
-        jump_group = QWidget()
+        jump_group = self.cleanup_jump_group = QWidget()
         jump_group.setFixedWidth(150)
         jump_group.setFixedHeight(36)
         jump_layout = QHBoxLayout(jump_group)
@@ -4139,6 +4133,7 @@ class MainWindow(QMainWindow):
         navigation.addWidget(self.cleanup_paging)
         navigation.addStretch()
         self.preview_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.preview_splitter.setHandleWidth(8)
         self.original_view = ImageView("原图")
         self.cleaned_view = ImageView("去背景结果")
         self.cleaned_view.preserve_preview_alpha = True
@@ -4164,6 +4159,9 @@ class MainWindow(QMainWindow):
         self.cleaned_preview_panel = build_preview_panel(self.cleaned_view, self.cleaned_filename,
                                                          self.transparent_preview)
         self.original_preview_panel = build_preview_panel(self.original_view, self.original_filename)
+        for preview_panel in (self.cleaned_preview_panel, self.original_preview_panel):
+            preview_panel.setObjectName("previewPane")
+            preview_panel.layout().setContentsMargins(6, 6, 6, 6)
         self.preview_splitter.addWidget(self.cleaned_preview_panel)
         self.preview_splitter.addWidget(self.original_preview_panel)
         layout.addWidget(self.preview_splitter, 1)
@@ -4327,7 +4325,7 @@ class MainWindow(QMainWindow):
         footer.setContentsMargins(0, 0, 0, 0)
         footer.setSpacing(5)
         self.cleanup_actions = actions = QHBoxLayout()
-        self.process_button = QPushButton("处理当前图片")
+        self.process_button = QPushButton("处理当前图片", objectName="primary")
         self.process_button.setObjectName("primary")
         self.process_button.clicked.connect(self.process)
         self.export_button = QPushButton("保存当前图片")
@@ -4362,9 +4360,9 @@ class MainWindow(QMainWindow):
         self.cleanup_review_button.setToolTip("保存当前未保存的初始化结果，并前往当前筛选范围内的下一张。")
         self.cleanup_review_button.setEnabled(False)
         self.cleanup_review_button.clicked.connect(self._save_review_and_next)
-        self.cleanup_delete_button = QPushButton("删除当前图片")
+        self.cleanup_delete_button = QPushButton("删除当前图片", objectName="danger")
         self.cleanup_delete_button.clicked.connect(self._delete_library_image)
-        self.cleanup_confirm_button = QPushButton("通过审核")
+        self.cleanup_confirm_button = QPushButton("通过审核", objectName="primary")
         self.cleanup_confirm_button.setToolTip("将当前初始化结果标为已审核，有未保存修改时先保存。")
         self.cleanup_confirm_button.setEnabled(False)
         self.cleanup_confirm_button.clicked.connect(self._confirm_initialized_review)
@@ -4390,9 +4388,7 @@ class MainWindow(QMainWindow):
         left_actions_layout.setSpacing(18)
         left_actions_layout.addWidget(self.cleanup_delete_button)
         left_actions_layout.addWidget(action_group)
-        side_width = max(left_actions.sizeHint().width(), self.cleanup_paging.sizeHint().width())
-        navigation.setColumnMinimumWidth(0, side_width)
-        navigation.setColumnMinimumWidth(2, side_width)
+        self.cleanup_left_actions = left_actions
         navigation.addWidget(left_actions, 0, 0, Qt.AlignmentFlag.AlignLeft)
         navigation.addWidget(self.reset_view_button, 0, 1, Qt.AlignmentFlag.AlignCenter)
         self.cleanup_first_row, self.cleanup_batch_row = QHBoxLayout(), QHBoxLayout()
@@ -4412,8 +4408,9 @@ class MainWindow(QMainWindow):
         self.cleaned_filename.setVisible(active)
         self.export_button.setVisible(not active)
         for button in (self.previous_button, self.next_button):
-            button.setMinimumWidth(72 if active else 90)
-        self.page_label.setMinimumWidth(85 if active else 105)
+            button.setMinimumWidth(62 if active else 90)
+        self.page_label.setMinimumWidth(60 if active else 105)
+        self.cleanup_jump_group.setFixedWidth(114 if active else 150)
         self.cleanup_paging.layout().setSpacing(8 if active else 12)
         for control in (self.process_button, self.export_button, self.batch_button):
             for layout in (self.cleanup_actions, self.cleanup_first_row, self.cleanup_batch_row):
@@ -4421,6 +4418,10 @@ class MainWindow(QMainWindow):
         if active:
             self.cleanup_project_navigation_layout.addWidget(
                 self.cleanup_paging, 0, 2, Qt.AlignmentFlag.AlignRight)
+            side_width = max(self.cleanup_left_actions.minimumSizeHint().width(),
+                             self.cleanup_paging.minimumSizeHint().width())
+            self.cleanup_project_navigation_layout.setColumnMinimumWidth(0, side_width)
+            self.cleanup_project_navigation_layout.setColumnMinimumWidth(2, side_width)
             self.preview_splitter.setSizes([1000, 1000])
             self.cleanup_first_row.addWidget(self.process_button, 1)
             self.cleanup_batch_row.addWidget(self.batch_button, 1)

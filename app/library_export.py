@@ -93,7 +93,9 @@ class LibraryExportStage(QWidget):
 
     def _build_ui(self):
         root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
         body = QHBoxLayout()
+        body.setSpacing(8)
         self.settings_panel, controls = card()
         self.settings_panel.setFixedWidth(294)
         controls.addWidget(heading("导出设置"))
@@ -181,6 +183,7 @@ class LibraryExportStage(QWidget):
         selection.addWidget(self.clear_checks)
         view.addLayout(selection)
         self.grid = QListWidget()
+        self.grid.setObjectName("glyphBrowser")
         self.grid.setViewMode(QListWidget.ViewMode.IconMode)
         self.grid.setMovement(QListWidget.Movement.Static)
         self.grid.setResizeMode(QListWidget.ResizeMode.Adjust)
@@ -228,18 +231,25 @@ class LibraryExportStage(QWidget):
         body.addWidget(self.views, 1)
         root.addLayout(body, 1)
 
-        footer = QHBoxLayout()
-        footer.addWidget(QLabel("目标路径示例"))
+        self.preview_panel, preview_layout = card()
+        self.preview_panel.setFixedWidth(255)
+        preview_layout.addWidget(heading("导出预览"))
+        preview_layout.addWidget(QLabel("目标路径示例", objectName="muted"))
         self.example = QLabel("—", wordWrap=True)
         self.example.setTextFormat(Qt.TextFormat.PlainText)
         self.example.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        footer.addWidget(self.example, 1)
+        self.example.setProperty("notice", "info")
+        preview_layout.addWidget(self.example)
+        self.preview_counts = QLabel(wordWrap=True)
+        self.preview_counts.setProperty("notice", "good")
+        preview_layout.addWidget(self.preview_counts)
+        preview_layout.addStretch(1)
         self.open_directory = button("打开导出目录", self._open_directory)
         self.open_directory.hide()
-        footer.addWidget(self.open_directory)
+        preview_layout.addWidget(self.open_directory)
         self.action = button("预览导出清单", self._preview_plan, True)
-        footer.addWidget(self.action)
-        root.addLayout(footer)
+        preview_layout.addWidget(self.action)
+        body.addWidget(self.preview_panel)
         self.cancel = button("取消任务", self._cancel)
         self.progress = TaskProgressLine("", self.cancel)
         self.progress.hide()
@@ -417,7 +427,8 @@ class LibraryExportStage(QWidget):
             for glyph in visible:
                 key, _, ready = self._thumbnail_request(glyph, icon)
                 unified = ready is not None
-                item = QListWidgetItem(f"{glyph.sequence:03d} · {'统一' if unified else '提取'}")
+                item = QListWidgetItem(f"{glyph.label} · {glyph.sequence:03d}")
+                item.setSizeHint(QSize(cell - 5, icon + 20))
                 item.setToolTip(f"{glyph.label} · {glyph.path.name}\n{'统一字形' if unified else '提取字形'}")
                 item.setData(Qt.ItemDataRole.UserRole, glyph.uid)
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
@@ -537,6 +548,10 @@ class LibraryExportStage(QWidget):
             self.preview_worker.requestInterruption()
             self.preview_worker.wait()
 
+    def closeEvent(self, event):  # noqa: N802
+        self.shutdown_previews()
+        super().closeEvent(event)
+
     def _check_item(self, item):
         uid = item.data(Qt.ItemDataRole.UserRole)
         if item.checkState() == Qt.CheckState.Checked:
@@ -584,6 +599,7 @@ class LibraryExportStage(QWidget):
         self.clear_checks.setEnabled(bool(self.checked))
         self.checked_label.setText(f"已勾选 {len(self.checked)} 个（含其他页）")
         self.counts.setText(f"计划导出 {len(selected)} 个\n统一 {unified} 个 · 提取 {len(selected) - unified} 个")
+        self.preview_counts.setText(self.counts.text())
         path = self.destination.text().strip()
         valid = bool(path and selected and self.project)
         example = "—"
@@ -629,6 +645,7 @@ class LibraryExportStage(QWidget):
         self.publish.setEnabled(bool(entries) and not collisions)
         self.settings_panel.setEnabled(False)
         self.views.setCurrentWidget(self.plan_view)
+        self.preview_panel.hide()
         self.action.hide()
 
     def _return_to_browser(self):
@@ -636,6 +653,7 @@ class LibraryExportStage(QWidget):
         self.plan_model.replace([], {})
         self.settings_panel.setEnabled(True)
         self.views.setCurrentWidget(self.browser)
+        self.preview_panel.show()
         self.action.show()
         self._refresh_page()
 

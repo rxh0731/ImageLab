@@ -2,8 +2,9 @@
 from pathlib import Path
 from PIL import Image
 from PySide6.QtCore import QSignalBlocker,QSize,Qt
-from PySide6.QtGui import QIcon,QImage,QPixmap
-from PySide6.QtWidgets import QAbstractItemView,QCheckBox,QHBoxLayout,QLabel,QListWidget,QListWidgetItem,QSplitter,QVBoxLayout,QWidget
+from PySide6.QtGui import QColor, QIcon, QImage, QPixmap
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QHBoxLayout, QLabel, QListWidget,
+                               QListWidgetItem, QSplitter, QVBoxLayout, QWidget)
 from .character_workspace import CharacterTask
 from .duplicate_matching import DuplicateScanCache, scan_duplicate_groups
 from .layout_widgets import TaskProgressLine
@@ -49,14 +50,81 @@ class DuplicateReviewStage(QWidget):
         restore_scroll(self.group_list, state.get("scroll", 0))
         restore_scroll(self.candidate_list, state.get("candidate_scroll", 0))
     def _build_ui(self):
-        root=QVBoxLayout(self); root.setContentsMargins(8,6,8,8)
-        body=self.body=QSplitter(Qt.Orientation.Horizontal)
-        lf,left=card(); lf.setMinimumWidth(220); lf.setMaximumWidth(290); left.addWidget(QLabel('检查设置',objectName='libraryHeading')); left.addWidget(QLabel('忽略四周透明留白，对齐后比较原始像素。少量去杂差异列为待确认。',objectName='muted',wordWrap=True)); self.summary=QLabel(wordWrap=True); left.addWidget(self.summary)
-        self.same_name_only=QCheckBox('只显示文字名称一致的重复组'); self.same_name_only.toggled.connect(self._filter_groups); left.addWidget(self.same_name_only)
-        self.pending_only=QCheckBox('只显示未确认组'); self.pending_only.setChecked(True); self.pending_only.toggled.connect(self._filter_groups); left.addWidget(self.pending_only); left.addWidget(QLabel('重复组列表',objectName='libraryHeading')); self.group_list=QListWidget(); self.group_list.currentRowChanged.connect(self._select_group); left.addWidget(self.group_list,1); self.scan_button=button('重新扫描已修改图片',self.scan); left.addWidget(self.scan_button); left.addWidget(button('导出重复检查报告',self.export_report)); body.addWidget(lf)
-        cf,center=card(); top=QHBoxLayout(); top.addWidget(QLabel('重复字形候选',objectName='libraryHeading')); top.addStretch(); self.group_label=QLabel(objectName='muted'); top.addWidget(self.group_label); center.addLayout(top); self.compare_note=QLabel(wordWrap=True); self.compare_note.setObjectName('muted'); center.addWidget(self.compare_note); self.candidate_list=QListWidget(); self.candidate_list.setViewMode(QListWidget.ViewMode.IconMode); self.candidate_list.setResizeMode(QListWidget.ResizeMode.Adjust); self.candidate_list.setMovement(QListWidget.Movement.Static); self.candidate_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection); self.candidate_list.setIconSize(QSize(116,116)); self.candidate_list.setGridSize(QSize(150,160)); self.candidate_list.currentRowChanged.connect(self._select_candidate); center.addWidget(self.candidate_list,1); center.addWidget(QLabel('蓝色边框为当前保留图片，橙色边框为重复候选。',objectName='muted')); body.addWidget(cf)
-        rf,right=card(); rf.setMinimumWidth(245); rf.setMaximumWidth(310); self.detail_title=QLabel(objectName='libraryHeading'); right.addWidget(self.detail_title); self.detail=QLabel(wordWrap=True); right.addWidget(self.detail); right.addWidget(QLabel('保留图片',objectName='libraryHeading')); self.keep_list=QListWidget(); self.keep_list.setMaximumHeight(150); self.keep_list.currentRowChanged.connect(self._select_candidate); right.addWidget(self.keep_list); right.addWidget(button('确认本组只保留一张',self.confirm_group,True)); right.addWidget(button('本组全部保留',self.keep_all)); right.addWidget(button('标记为不同字形',self.mark_different)); right.addStretch(); body.addWidget(rf); root.addWidget(body,1)
-        footer=QHBoxLayout(); footer.addStretch(1); self.previous=button('上一组',lambda:self._move_group(-1)); self.next=button('下一组',lambda:self._move_group(1)); footer.addWidget(self.previous); footer.addWidget(self.next)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        body = self.body = QSplitter(Qt.Orientation.Horizontal)
+        body.setHandleWidth(8)
+        body.setChildrenCollapsible(False)
+
+        sidebar, left = card()
+        sidebar.setFixedWidth(255)
+        left.addWidget(QLabel('查重设置', objectName='libraryHeading'))
+        note = QLabel('忽略四周透明留白，对齐后比较像素；轻微去杂差异交由人工确认。', wordWrap=True)
+        note.setProperty('notice', 'info')
+        left.addWidget(note)
+        self.same_name_only = QCheckBox('仅显示文字名称一致的重复组')
+        self.same_name_only.toggled.connect(self._filter_groups)
+        left.addWidget(self.same_name_only)
+        self.pending_only = QCheckBox('仅显示未确认组', checked=True)
+        self.pending_only.toggled.connect(self._filter_groups)
+        left.addWidget(self.pending_only)
+        self.summary = QLabel(wordWrap=True, objectName='muted')
+        left.addWidget(self.summary)
+        self.scan_button = button('重新扫描已修改图片', self.scan, True)
+        left.addWidget(self.scan_button)
+        left.addStretch(1)
+        left.addWidget(button('导出重复检查报告', self.export_report))
+        body.addWidget(sidebar)
+
+        comparison, center = card()
+        top = QHBoxLayout()
+        top.addWidget(QLabel('字形对照', objectName='libraryHeading'), 1)
+        self.group_label = QLabel(objectName='muted')
+        top.addWidget(self.group_label)
+        self.previous = button('上一组', lambda: self._move_group(-1))
+        self.next = button('下一组', lambda: self._move_group(1))
+        top.addWidget(self.previous)
+        top.addWidget(self.next)
+        center.addLayout(top)
+        self.compare_note = QLabel(wordWrap=True, objectName='muted')
+        center.addWidget(self.compare_note)
+        self.candidate_list = QListWidget(objectName='glyphBrowser')
+        self.candidate_list.setViewMode(QListWidget.ViewMode.IconMode)
+        self.candidate_list.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.candidate_list.setMovement(QListWidget.Movement.Static)
+        self.candidate_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.candidate_list.setIconSize(QSize(208, 208))
+        self.candidate_list.setGridSize(QSize(232, 258))
+        self.candidate_list.currentRowChanged.connect(self._select_candidate)
+        center.addWidget(self.candidate_list, 1)
+        center.addWidget(QLabel('点选要保留的字形，再确认本组。', objectName='muted'))
+        body.addWidget(comparison)
+        body.setStretchFactor(1, 1)
+
+        results, right = card()
+        results.setFixedWidth(285)
+        right.addWidget(QLabel('重复候选', objectName='libraryHeading'))
+        self.group_list = QListWidget(objectName='pageList')
+        self.group_list.currentRowChanged.connect(self._select_group)
+        right.addWidget(self.group_list, 1)
+        self.detail_title = QLabel(objectName='libraryHeading')
+        right.addWidget(self.detail_title)
+        self.detail = QLabel(wordWrap=True)
+        right.addWidget(self.detail)
+        self.keep_list = QListWidget()
+        self.keep_list.setMaximumHeight(92)
+        self.keep_list.currentRowChanged.connect(self._select_candidate)
+        right.addWidget(self.keep_list)
+        self.confirm_button = button('确认本组只保留所选字形', self.confirm_group)
+        self.confirm_button.setObjectName('save')
+        self.keep_all_button = button('本组全部保留', self.keep_all)
+        right.addWidget(self.confirm_button)
+        right.addWidget(self.keep_all_button)
+        body.addWidget(results)
+        root.addWidget(body, 1)
+
+        footer = QHBoxLayout()
+        footer.addStretch(1)
         self.continue_button = button('完成检查，进入字形统一', self.open_coordination, True)
         footer.addWidget(self.continue_button)
         root.addLayout(footer)
@@ -161,6 +229,7 @@ class DuplicateReviewStage(QWidget):
             kind = '微小差异' if g['near'] else '完全一致'
             item = QListWidgetItem(f'{label} · {len(g["entries"])} 张 · {kind} · {self._decision_state(g)}')
             item.setData(Qt.ItemDataRole.UserRole, g['digest'])
+            item.setForeground(QColor('#bdebd6' if self._decision_state(g) == '已确认' else '#ffd590'))
             self.group_list.addItem(item)
         self.group_list.blockSignals(False); self.group_index=min(self.group_index,max(0,len(visible)-1));
         if visible:self.group_list.setCurrentRow(self.group_index)
@@ -173,7 +242,15 @@ class DuplicateReviewStage(QWidget):
     def _show_group(self,g):
         entries=g['entries']; decision=self.decisions.get(g['digest'],{}); keep_uid=decision.get('keep_uid',entries[0]['uid']); self.candidate_list.blockSignals(True); self.keep_list.blockSignals(True); self.candidate_list.clear(); self.keep_list.clear()
         for e in entries:
-            item=QListWidgetItem(f'{e["label"]}\n{Path(e["path"]).stem}'); item.setData(Qt.ItemDataRole.UserRole,e['uid']); item.setToolTip(f'{e["page"]} · 第 {e["sequence"]} 字\n{e["path"]}'); item.setIcon(self._thumbnail(Path(e['path']))); self.candidate_list.addItem(item); k=QListWidgetItem(f'{e["page"]} · 第 {e["sequence"]} 字 · {e["label"]}'); k.setData(Qt.ItemDataRole.UserRole,e['uid']); self.keep_list.addItem(k)
+            code = e.get("grid_code") or f"序号 {e['sequence']}"
+            item = QListWidgetItem(f'{e["label"]}\n行列号 {code}\n{Path(e["path"]).stem}')
+            item.setData(Qt.ItemDataRole.UserRole, e['uid'])
+            item.setToolTip(f'{e["page"]} · 行列号 {code} · 第 {e["sequence"]} 字\n{e["path"]}')
+            item.setIcon(self._thumbnail(Path(e['path'])))
+            self.candidate_list.addItem(item)
+            k = QListWidgetItem(f'{e["page"]} · 行列号 {code} · 第 {e["sequence"]} 字 · {e["label"]}')
+            k.setData(Qt.ItemDataRole.UserRole, e['uid'])
+            self.keep_list.addItem(k)
         self.candidate_list.blockSignals(False)
         self.keep_list.blockSignals(False)
         selected = next((i for i, e in enumerate(entries) if e['uid'] == keep_uid), 0)
@@ -192,13 +269,24 @@ class DuplicateReviewStage(QWidget):
         self.status.setText(self._decision_state(g))
         self.previous.setEnabled(self.group_index > 0)
         self.next.setEnabled(self.group_index + 1 < len(self._visible_groups()))
-    def _thumbnail(self,path):
+        self.confirm_button.setEnabled(True)
+        self.keep_all_button.setEnabled(True)
+    def _thumbnail(self, path):
+        size = self.candidate_list.iconSize().width()
         try:
-            with Image.open(path) as source:
-                image=source.convert('RGBA'); alpha=image.getchannel('A'); box=alpha.getbbox(); alpha.close();
-                if box: cropped=image.crop(box); image.close(); image=cropped
-                image.thumbnail((116,116),Image.Resampling.LANCZOS); bg=Image.new('RGB',image.size,'white'); bg.paste(image,mask=image.getchannel('A')); raw=bg.tobytes(); result=QPixmap.fromImage(QImage(raw,bg.width,bg.height,bg.width*3,QImage.Format.Format_RGB888).copy()); bg.close(); image.close(); return QIcon(result)
-        except (OSError,ValueError): return QIcon()
+            with Image.open(path) as source, source.convert('RGBA') as image:
+                with image.getchannel('A') as alpha:
+                    bounds = alpha.getbbox() or (0, 0, image.width, image.height)
+                with image.crop(bounds) as cropped, Image.new('RGBA', (size, size), '#e9e2d4') as paper:
+                    cropped.thumbnail((size - 16, size - 16), Image.Resampling.LANCZOS)
+                    origin = ((size - cropped.width) // 2, (size - cropped.height) // 2)
+                    paper.alpha_composite(cropped, origin)
+                    with paper.convert('RGB') as opaque:
+                        raw = opaque.tobytes()
+                        preview = QImage(raw, size, size, size * 3, QImage.Format.Format_RGB888).copy()
+                        return QIcon(QPixmap.fromImage(preview))
+        except (OSError, ValueError):
+            return QIcon()
     def _select_candidate(self,row):
         if row<0:return
         with QSignalBlocker(self.candidate_list),QSignalBlocker(self.keep_list): self.candidate_list.setCurrentRow(row); self.keep_list.setCurrentRow(row)
@@ -240,7 +328,17 @@ class DuplicateReviewStage(QWidget):
     def _current_group(self):
         v=self._visible_groups(); return v[self.group_index] if 0<=self.group_index<len(v) else None
     def _move_group(self,offset): self.group_index=max(0,min(len(self._visible_groups())-1,self.group_index+offset)); self.group_list.setCurrentRow(self.group_index)
-    def _clear_group(self): self.candidate_list.clear(); self.keep_list.clear(); self.group_label.clear(); self.detail_title.setText('请选择重复组'); self.detail.clear(); self.compare_note.clear(); self.previous.setEnabled(False); self.next.setEnabled(False)
+    def _clear_group(self):
+        self.candidate_list.clear()
+        self.keep_list.clear()
+        self.group_label.clear()
+        self.detail_title.setText('请选择重复组')
+        self.detail.clear()
+        self.compare_note.clear()
+        self.previous.setEnabled(False)
+        self.next.setEnabled(False)
+        self.confirm_button.setEnabled(False)
+        self.keep_all_button.setEnabled(False)
     def export_report(self):
         if self.project: write_json(self.project.metadata/'重复字形检查报告.json',{'version':1,'groups':self.groups,'decisions':self.decisions}); self.status.setText('重复检查报告已保存')
     def open_coordination(self):

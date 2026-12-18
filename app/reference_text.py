@@ -134,12 +134,12 @@ def _normalize(text: str) -> str:
 
 
 REVIEW_STATES = {
-    "same": ("一致", "#234337", "#9ce6bb"),
-    "variant": ("异体", "#203f58", "#a4d7ff"),
+    "same": ("一致", "#24553f", "#bdebd6"),
+    "variant": ("异体", "#294e73", "#cce3ff"),
     "simplified": ("简繁", "#392e51", "#dec3ff"),
-    "suspect": ("疑似误识", "#503a24", "#ffcd91"),
-    "unknown": ("待核对", "#353d48", "#dae1eb"),
-    "confirmed": ("已人工核对", "#25433e", "#a5e4d6"),
+    "suspect": ("疑似误识", "#68461e", "#ffd590"),
+    "unknown": ("待核对", "#3a454f", "#dce4eb"),
+    "confirmed": ("已人工核对", "#24553f", "#bdebd6"),
 }
 
 
