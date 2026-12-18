@@ -25,6 +25,7 @@ from .ocr_models import DEFAULT_MODEL, model_info, recognize_regions as recogniz
 from .timing import write_timing
 from .diagnostics import DiagnosticRun, task_checkpoint
 from .widgets import NoWheelComboBox, NoWheelDoubleSpinBox, PageJumpSpinBox
+from .workbench_theme import SIDEBAR_WIDTH
 
 STAGES = ("cleanup", "characters", "ocr")
 NAMES = {"cleanup": "抠图", "characters": "分字", "ocr": "文字识别"}
@@ -183,7 +184,7 @@ class AlgorithmAdjustmentPage(QWidget):
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(4)
         self.sidebar_frame = QFrame(objectName="libraryCard")
-        self.sidebar_frame.setFixedWidth(302)
+        self.sidebar_frame.setFixedWidth(SIDEBAR_WIDTH)
         sidebar_frame_layout = QVBoxLayout(self.sidebar_frame)
         sidebar_frame_layout.setContentsMargins(6, 6, 6, 6)
         sidebar = QWidget()
